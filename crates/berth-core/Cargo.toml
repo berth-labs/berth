@@ -13,7 +13,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 sha2 = "0.10"
 hex = "0.4"
 rusqlite = { version = "0.37", features = ["bundled", "backup"] }
-walkdir = "2"
+walkdir = "3"
 zstd = "0.13"
 regex = "1"
 toml_edit = "0.23"
