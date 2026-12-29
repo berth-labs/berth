@@ -114,6 +114,7 @@ Isolated `BERTH_HOME` runs (demo data and smoke tests) skip the UltraContext run
 
 ```sh
 brew tap berth-labs/berth
+brew trust berth-labs/berth
 brew install --cask berth-labs/berth/berth
 ```
 

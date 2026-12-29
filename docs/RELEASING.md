@@ -25,6 +25,7 @@ gh run watch "$(gh run list --workflow Release --limit 1 --json databaseId --jq 
 Check the result on a Mac:
 ```sh
 brew tap berth-labs/berth
+brew trust berth-labs/berth
 brew install --cask berth-labs/berth/berth
 ```
 

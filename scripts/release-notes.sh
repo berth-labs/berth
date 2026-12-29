@@ -26,6 +26,7 @@ With [Homebrew](https://brew.sh):
 
 \`\`\`bash
 brew tap ${OWNER}/berth
+brew trust ${OWNER}/berth
 brew install --cask ${OWNER}/berth/berth
 \`\`\`
 
