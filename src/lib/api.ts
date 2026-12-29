@@ -61,7 +61,6 @@ export const api = {
 
   getIndexHealth: () => call<IndexHealth>("get_index_health"),
   startContextIndex: () => call<IndexHealth>("start_context_index"),
-  stopContextIndex: () => call<IndexHealth>("stop_context_index"),
   restartContextIndex: () => call<IndexHealth>("restart_context_index"),
   reindexContextIndex: () => call<void>("reindex_context_index"),
 

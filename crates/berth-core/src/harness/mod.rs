@@ -18,12 +18,12 @@ pub use backup::HarnessBackup;
 pub use mask::{MCPMask, McpMask, mask_json};
 pub use mcp::{
     McpCatalogView, McpImportResult, McpScope, McpServerView, McpVariantView, UnmanagedMcpView,
-    ensure_context_index_server, mcp_catalog, mcp_import, mcp_set_enabled,
+    ensure_ultracontext_defaults, ensure_ultracontext_server, mcp_catalog, mcp_import, mcp_set_enabled,
 };
 pub use skills::{
     BrokenSkillLinkView, ManagedSkillView, SkillCatalogView, SkillMigrationPreview,
     SkillMigrationPreviewItem, SkillMigrationResult, SkillSourceView, UnmanagedSkillView,
-    register_builtins, skill_set_enabled, skills_catalog, skills_migrate, skills_migrate_preview,
+    apply_required_skill_defaults, register_builtins, skill_set_enabled, skills_catalog, skills_migrate, skills_migrate_preview,
     skills_root,
 };
 
@@ -206,4 +206,14 @@ pub(crate) fn ensure_schema(db: &AppDatabase) -> CoreResult<()> {
         )?;
         Ok(())
     })
+}
+
+/// Applies all required default catalog entries for UltraContext.
+pub fn ensure_required_defaults(
+    db: &AppDatabase,
+    env: &HostEnvironment,
+) -> CoreResult<()> {
+    ensure_ultracontext_defaults(db, env)?;
+    apply_required_skill_defaults(db, env)?;
+    Ok(())
 }

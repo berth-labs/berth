@@ -76,6 +76,7 @@ export function McpPage() {
   };
 
   const handleToggle = (server: McpServerView, harness: HarnessApp, enabled: boolean) => {
+    if (server.required) return;
     if (!saving.start(server.id)) return;
     setEnabled.mutate(
       { serverId: server.id, harness, enabled },

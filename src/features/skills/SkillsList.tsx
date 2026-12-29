@@ -513,7 +513,9 @@ function ManagedSkillRow({
           <span className="min-w-0 truncate text-[13px] font-medium leading-[1.25] text-foreground">
             {skill.name}
           </span>
-          {builtin ? (
+          {skill.required ? (
+            <BadgePill tone="info">Required</BadgePill>
+          ) : builtin ? (
             <BadgePill tone="neutral">Built-in</BadgePill>
           ) : (
             skill.sourceHarnesses.map((harness) => (
@@ -541,6 +543,7 @@ function ManagedSkillRow({
           checked={skill.enabled[harness] === true}
           installed={installedHarnesses.includes(harness)}
           saving={saving}
+          locked={skill.required}
           onCheckedChange={(next) => onToggle(skill, harness, next)}
         />
       ))}

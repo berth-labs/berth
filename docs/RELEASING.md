@@ -1,7 +1,7 @@
 # Releasing
 
-Berth ships as a GitHub Release (a zip of `Berth.app` with a SHA-256) and as a Homebrew cask.
-This repository is its own Homebrew tap, so there is no second repository to maintain.
+Berth ships as a GitHub Release (a zip of `Berth.app` with a SHA-256) and through the dedicated
+Homebrew tap repository `berth-labs/homebrew-berth` (`brew tap berth-labs/berth`).
 
 ## What happens on a release
 1. `scripts/release.sh X.Y.Z` checks that the tree is clean, `main` matches `origin/main`, the tag is new and
@@ -10,8 +10,8 @@ This repository is its own Homebrew tap, so there is no second repository to mai
 2. The tag starts `.github/workflows/release.yml`. It runs the CI workflow in full (build, tests, universal bundle,
    smoke test). Nothing is published unless it passes.
 3. It builds the zip and checksum with `scripts/make-app-bundle.sh dist`, writes the release notes and the cask
-   with `scripts/release-notes.sh`, and publishes the GitHub Release.
-4. For a stable version it commits the cask to `Casks/berth.rb` on `main`.
+   with `scripts/release-notes.sh`, and publishes the GitHub Release with the zip, checksum and `berth.rb` cask asset.
+4. The `berth-labs/homebrew-berth` tap syncs its `Casks/berth.rb` from the latest release's `berth.rb` asset.
 
 ## Cutting a release
 ```sh
@@ -24,13 +24,13 @@ gh run watch "$(gh run list --workflow Release --limit 1 --json databaseId --jq 
 
 Check the result on a Mac:
 ```sh
-brew tap ridvanaltun/berth https://github.com/ridvanaltun/Berth
-brew install --cask ridvanaltun/berth/berth
+brew tap berth-labs/berth
+brew install --cask berth-labs/berth/berth
 ```
 
 ## Versions and prereleases
 - The version lives in `package.json` and `src-tauri/tauri.conf.json` (and the workspace `Cargo.toml`). The tag must match it.
-- A version with a suffix, such as `0.1.0-beta.1`, is published as a prerelease. Its cask is not committed to `main`,
+- A version with a suffix, such as `0.1.0-beta.1`, is published as a prerelease. The tap only promotes stable releases,
   so Homebrew keeps offering the last stable version.
 - A manual run of the Release workflow (workflow_dispatch) publishes a draft unless `draft` is unchecked.
 

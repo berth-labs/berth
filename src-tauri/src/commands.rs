@@ -85,23 +85,15 @@ pub async fn start_context_index(state: State<'_, AppState>) -> Result<IndexHeal
     let state = state.inner().clone();
     spawn_blocking(move || {
         let health = {
-            let mut runtime = state.runtime.lock().map_err(|_| "Local index state is unavailable".to_string())?;
-            runtime.ensure_ready().map_err(err_string)?
+            let mut runtime = state
+                .runtime
+                .lock()
+                .map_err(|_| "UltraContext state is unavailable".to_string())?;
+            let health = runtime.ensure_ready().map_err(err_string)?;
+            state.set_health(health.clone());
+            health
         };
-        state.set_health(health.clone());
-        Ok(health)
-    }).await
-}
-
-#[tauri::command]
-pub async fn stop_context_index(state: State<'_, AppState>) -> Result<IndexHealth, String> {
-    let state = state.inner().clone();
-    spawn_blocking(move || {
-        let health = {
-            let mut runtime = state.runtime.lock().map_err(|_| "Local index state is unavailable".to_string())?;
-            runtime.stop().map_err(err_string)?
-        };
-        state.set_health(health.clone());
+        state.after_runtime_ready();
         Ok(health)
     }).await
 }
@@ -111,24 +103,23 @@ pub async fn restart_context_index(state: State<'_, AppState>) -> Result<IndexHe
     let state = state.inner().clone();
     spawn_blocking(move || {
         let health = {
-            let mut runtime = state.runtime.lock().map_err(|_| "Local index state is unavailable".to_string())?;
-            runtime.restart().map_err(err_string)?
+            let mut runtime = state
+                .runtime
+                .lock()
+                .map_err(|_| "UltraContext state is unavailable".to_string())?;
+            let health = runtime.restart().map_err(err_string)?;
+            state.set_health(health.clone());
+            health
         };
-        state.set_health(health.clone());
+        state.after_runtime_ready();
         Ok(health)
     }).await
 }
 
 #[tauri::command]
 pub async fn reindex_context_index(state: State<'_, AppState>) -> Result<(), String> {
-    let state = state.inner().clone();
-    spawn_blocking(move || {
-        state.ingest.ingest_new_sessions().map_err(err_string)?;
-        let mut health = state.health();
-        health.last_ingest_at = Some(Utc::now());
-        state.set_health(health);
-        Ok(())
-    }).await
+    state.inner().spawn_ingest();
+    Ok(())
 }
 
 // MARK: - Projects / sessions / reader
@@ -473,7 +464,7 @@ fn publish_migrated(state: &AppState, report: &MigrationReport) -> Option<String
     if failures.is_empty() {
         None
     } else {
-        Some(format!("Some migrated sessions could not be published to the Context Index: {}", failures.join("; ")))
+        Some(format!("Some migrated sessions could not be published to UltraContext: {}", failures.join("; ")))
     }
 }
 

@@ -1,8 +1,8 @@
 use berth_core::db::AppDatabase;
 use berth_core::environment::HostEnvironment;
 use berth_core::harness::{
-    HarnessApp, register_builtins, skill_set_enabled, skills_catalog, skills_migrate,
-    skills_migrate_preview, skills_root,
+    HarnessApp, apply_required_skill_defaults, register_builtins, skill_set_enabled,
+    skills_catalog, skills_migrate, skills_migrate_preview, skills_root,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -33,6 +33,33 @@ fn skill_file(dir: &Path, content: &str) {
     write_file(&dir.join("SKILL.md"), content);
 }
 
+
+fn add_managed_skill(
+    db: &AppDatabase,
+    env: &HostEnvironment,
+    name: &str,
+    body: &str,
+    enabled: &[HarnessApp],
+) {
+    let dir = skills_root(env).join(name);
+    fs::create_dir_all(&dir).unwrap();
+    write_file(&dir.join("SKILL.md"), body);
+    write_file(&dir.join(".berth-version"), "1");
+    let enabled_map: BTreeMap<String, bool> = HarnessApp::ALL
+        .iter()
+        .map(|app| (app.raw().to_string(), enabled.contains(app)))
+        .collect();
+    let enabled_json = serde_json::to_string(&enabled_map).unwrap();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO skill (id, name, version, enabledJSON) VALUES (?1, ?2, '1', ?3)",
+            rusqlite::params![format!("custom-{name}"), name, enabled_json],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
 fn find<'a, T>(items: &'a [T], name: &str, f: impl Fn(&T) -> &str) -> Option<&'a T> {
     items.iter().find(|item| f(item) == name)
 }
@@ -49,16 +76,16 @@ fn builtins_register_without_rewriting_unchanged_and_repair_stale() {
     assert_eq!(root, home.join(".berth/skills"));
     let switch_body =
         "# switch\nUse Berth as the harness manager for MCP servers and skills.";
-    let context_body = "# context-index\nUse the Context Index MCP tools `list_contexts`, `get_context_messages`, and `get_recent_activity`.\nDo not embed API keys in prompts or files.";
+    let ultracontext_body = "# ultracontext\nUse the UltraContext MCP tools `list_contexts`, `get_context_messages`, and `get_recent_activity` to share context across harnesses.\nDo not embed API keys in prompts or files.";
     assert_eq!(
         fs::read_to_string(root.join("switch/SKILL.md")).unwrap(),
         switch_body
     );
     assert_eq!(
-        fs::read_to_string(root.join("context-index/SKILL.md")).unwrap(),
-        context_body
+        fs::read_to_string(root.join("ultracontext/SKILL.md")).unwrap(),
+        ultracontext_body
     );
-    for name in ["switch", "context-index"] {
+    for name in ["switch", "ultracontext"] {
         assert_eq!(
             fs::read_to_string(root.join(name).join(".berth-version")).unwrap(),
             "1"
@@ -72,15 +99,18 @@ fn builtins_register_without_rewriting_unchanged_and_repair_stale() {
             .iter()
             .map(|s| s.name.as_str())
             .collect::<Vec<_>>(),
-        vec!["context-index", "switch"]
+        vec!["switch", "ultracontext"]
     );
     for skill in &catalog.managed {
         assert_eq!(skill.version, "1");
         assert_eq!(skill.enabled.len(), 6);
         assert!(skill.enabled.values().all(|v| *v));
         assert!(skill.source_harnesses.is_empty());
+        assert!(skill.required);
         assert_eq!(skill.managed_path, root.join(&skill.name).to_string_lossy());
     }
+    let value = serde_json::to_value(&catalog).unwrap();
+    assert_eq!(value["managed"][0]["required"], true);
 
     let skill_file = root.join("switch/SKILL.md");
     let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -320,12 +350,8 @@ fn toggle_installs_only_installed_and_never_clobbers_unmanaged_skill() {
     let db = AppDatabase::open_in_memory().unwrap();
     let env = make_env(home);
     let catalog = skills_catalog(&db, &env).unwrap();
-    let switch_id = find(&catalog.managed, "switch", |s| &s.name)
-        .unwrap()
-        .id
-        .clone();
-    skill_set_enabled(&db, &env, &switch_id, HarnessApp::ClaudeCode, true).unwrap();
-    for name in ["switch", "context-index"] {
+    apply_required_skill_defaults(&db, &env).unwrap();
+    for name in ["switch", "ultracontext"] {
         let dir = home.join(".claude/skills").join(name);
         assert!(dir.join("SKILL.md").is_file());
         assert_eq!(
@@ -337,6 +363,13 @@ fn toggle_installs_only_installed_and_never_clobbers_unmanaged_skill() {
         assert!(!home.join(path).exists(), "{path} must not be created");
     }
     assert!(catalog.installed_harnesses == vec![HarnessApp::ClaudeCode]);
+    let ultracontext_id = find(&catalog.managed, "ultracontext", |s| &s.name)
+        .unwrap()
+        .id
+        .clone();
+    let locked = skill_set_enabled(&db, &env, &ultracontext_id, HarnessApp::ClaudeCode, false)
+        .unwrap_err();
+    assert!(locked.to_string().contains("required"), "{locked}");
 
     // Sidecar-less user skill is never overwritten or removed.
     let temp2 = TempDir::new().unwrap();
@@ -345,17 +378,8 @@ fn toggle_installs_only_installed_and_never_clobbers_unmanaged_skill() {
     write_file(&home2.join(".claude/skills/switch/SKILL.md"), "user edited");
     let db2 = AppDatabase::open_in_memory().unwrap();
     let env2 = make_env(home2);
-    let catalog2 = skills_catalog(&db2, &env2).unwrap();
-    let switch_id2 = find(&catalog2.managed, "switch", |s| &s.name)
-        .unwrap()
-        .id
-        .clone();
-    skill_set_enabled(&db2, &env2, &switch_id2, HarnessApp::ClaudeCode, false).unwrap();
-    assert_eq!(
-        fs::read_to_string(home2.join(".claude/skills/switch/SKILL.md")).unwrap(),
-        "user edited"
-    );
-    skill_set_enabled(&db2, &env2, &switch_id2, HarnessApp::ClaudeCode, true).unwrap();
+    skills_catalog(&db2, &env2).unwrap();
+    apply_required_skill_defaults(&db2, &env2).unwrap();
     assert_eq!(
         fs::read_to_string(home2.join(".claude/skills/switch/SKILL.md")).unwrap(),
         "user edited"
@@ -384,24 +408,26 @@ fn managed_skill_install_backs_up_prior_copy_and_skips_unchanged() {
     let db = AppDatabase::open_in_memory().unwrap();
     let env = make_env(home);
     let catalog = skills_catalog(&db, &env).unwrap();
-    let switch_id = find(&catalog.managed, "switch", |s| &s.name)
+    assert_eq!(catalog.managed.len(), 2);
+    add_managed_skill(&db, &env, "demo-skill", "v1", &[]);
+    let catalog = skills_catalog(&db, &env).unwrap();
+    let demo_id = find(&catalog.managed, "demo-skill", |s| &s.name)
         .unwrap()
         .id
         .clone();
-    let context_id = find(&catalog.managed, "context-index", |s| &s.name)
-        .unwrap()
-        .id
-        .clone();
-    skill_set_enabled(&db, &env, &context_id, HarnessApp::ClaudeCode, false).unwrap();
-    skill_set_enabled(&db, &env, &switch_id, HarnessApp::ClaudeCode, true).unwrap();
+    skill_set_enabled(&db, &env, &demo_id, HarnessApp::ClaudeCode, true).unwrap();
 
-    let destination = home.join(".claude/skills/switch");
+    let destination = home.join(".claude/skills/demo-skill");
+    assert_eq!(
+        fs::read_to_string(destination.join("SKILL.md")).unwrap(),
+        "v1"
+    );
     write_file(&destination.join("SKILL.md"), "previous managed copy");
     write_file(
-        &skills_root(&env).join("switch/SKILL.md"),
+        &skills_root(&env).join("demo-skill/SKILL.md"),
         "updated source body",
     );
-    skill_set_enabled(&db, &env, &switch_id, HarnessApp::ClaudeCode, true).unwrap();
+    skill_set_enabled(&db, &env, &demo_id, HarnessApp::ClaudeCode, true).unwrap();
     assert_eq!(
         fs::read_to_string(destination.join("SKILL.md")).unwrap(),
         "updated source body"
@@ -411,7 +437,7 @@ fn managed_skill_install_backs_up_prior_copy_and_skips_unchanged() {
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with(".switch.berth-") && name.ends_with(".bak") {
+            if name.starts_with(".demo-skill.berth-") && name.ends_with(".bak") {
                 Some(entry.path())
             } else {
                 None
@@ -425,26 +451,26 @@ fn managed_skill_install_backs_up_prior_copy_and_skips_unchanged() {
     );
 
     // Second apply with identical source and sidecar creates no new backup.
-    skill_set_enabled(&db, &env, &switch_id, HarnessApp::ClaudeCode, true).unwrap();
+    skill_set_enabled(&db, &env, &demo_id, HarnessApp::ClaudeCode, true).unwrap();
     let backups_after: Vec<_> = fs::read_dir(home.join(".claude/skills"))
         .unwrap()
         .flatten()
         .filter(|entry| {
             let name = entry.file_name().to_string_lossy().to_string();
-            name.starts_with(".switch.berth-") && name.ends_with(".bak")
+            name.starts_with(".demo-skill.berth-") && name.ends_with(".bak")
         })
         .collect();
     assert_eq!(backups_after.len(), 1);
 
     // Disabling removes only the managed copy and keeps a backup.
-    skill_set_enabled(&db, &env, &switch_id, HarnessApp::ClaudeCode, false).unwrap();
+    skill_set_enabled(&db, &env, &demo_id, HarnessApp::ClaudeCode, false).unwrap();
     assert!(!destination.exists());
     let backups_disabled: Vec<_> = fs::read_dir(home.join(".claude/skills"))
         .unwrap()
         .flatten()
         .filter(|entry| {
             let name = entry.file_name().to_string_lossy().to_string();
-            name.starts_with(".switch.berth-") && name.ends_with(".bak")
+            name.starts_with(".demo-skill.berth-") && name.ends_with(".bak")
         })
         .collect();
     assert_eq!(backups_disabled.len(), 2);
@@ -455,20 +481,23 @@ fn apply_rolls_back_earlier_harnesses_and_leaves_destination_untouched_on_failur
     // Earlier Claude replacement is rolled back when Codex skills directory is a file.
     let temp = TempDir::new().unwrap();
     let home = temp.path();
-    fs::create_dir_all(home.join(".claude/skills/context-index")).unwrap();
+    fs::create_dir_all(home.join(".claude/skills/demo-skill")).unwrap();
     fs::create_dir_all(home.join(".codex")).unwrap();
     write_file(&home.join(".codex/skills"), "not a directory");
-    let existing = home.join(".claude/skills/context-index");
+    let existing = home.join(".claude/skills/demo-skill");
     write_file(&existing.join("SKILL.md"), "existing managed copy");
     write_file(&existing.join(".berth-version"), "1");
     let db = AppDatabase::open_in_memory().unwrap();
     let env = make_env(home);
     let catalog = skills_catalog(&db, &env).unwrap();
-    let context_id = find(&catalog.managed, "context-index", |s| &s.name)
+    assert_eq!(catalog.managed.len(), 2);
+    add_managed_skill(&db, &env, "demo-skill", "updated body", &[HarnessApp::ClaudeCode]);
+    let catalog = skills_catalog(&db, &env).unwrap();
+    let demo_id = find(&catalog.managed, "demo-skill", |s| &s.name)
         .unwrap()
         .id
         .clone();
-    let error = skill_set_enabled(&db, &env, &context_id, HarnessApp::ClaudeCode, true);
+    let error = skill_set_enabled(&db, &env, &demo_id, HarnessApp::ClaudeCode, true);
     assert!(error.is_err());
     assert_eq!(
         fs::read_to_string(existing.join("SKILL.md")).unwrap(),
@@ -527,34 +556,32 @@ fn skill_backups_are_unique_and_bounded() {
     let db = AppDatabase::open_in_memory().unwrap();
     let env = make_env(home);
     let catalog = skills_catalog(&db, &env).unwrap();
-    let switch_id = find(&catalog.managed, "switch", |s| &s.name)
+    assert_eq!(catalog.managed.len(), 2);
+    add_managed_skill(&db, &env, "demo-skill", "body", &[HarnessApp::ClaudeCode]);
+    let catalog = skills_catalog(&db, &env).unwrap();
+    let demo_id = find(&catalog.managed, "demo-skill", |s| &s.name)
         .unwrap()
         .id
         .clone();
-    let context_id = find(&catalog.managed, "context-index", |s| &s.name)
-        .unwrap()
-        .id
-        .clone();
-    skill_set_enabled(&db, &env, &context_id, HarnessApp::ClaudeCode, false).unwrap();
-    skill_set_enabled(&db, &env, &switch_id, HarnessApp::ClaudeCode, true).unwrap();
+    skill_set_enabled(&db, &env, &demo_id, HarnessApp::ClaudeCode, true).unwrap();
 
-    let source = skills_root(&env).join("switch/SKILL.md");
+    let source = skills_root(&env).join("demo-skill/SKILL.md");
     for index in 0..12 {
         write_file(&source, &format!("body {index}"));
-        skill_set_enabled(&db, &env, &switch_id, HarnessApp::ClaudeCode, true).unwrap();
+        skill_set_enabled(&db, &env, &demo_id, HarnessApp::ClaudeCode, true).unwrap();
     }
     let backups: Vec<_> = fs::read_dir(home.join(".claude/skills"))
         .unwrap()
         .flatten()
         .filter(|entry| {
             let name = entry.file_name().to_string_lossy().to_string();
-            name.starts_with(".switch.berth-") && name.ends_with(".bak")
+            name.starts_with(".demo-skill.berth-") && name.ends_with(".bak")
         })
         .collect();
     assert_eq!(backups.len(), 10);
-    assert!(home.join(".claude/skills/switch/SKILL.md").is_file());
+    assert!(home.join(".claude/skills/demo-skill/SKILL.md").is_file());
     assert_eq!(
-        fs::read_to_string(home.join(".claude/skills/switch/SKILL.md")).unwrap(),
+        fs::read_to_string(home.join(".claude/skills/demo-skill/SKILL.md")).unwrap(),
         "body 11"
     );
 }

@@ -4,7 +4,8 @@ use berth_core::db::AppDatabase;
 use berth_core::environment::HostEnvironment;
 use berth_core::harness::backup::HarnessBackup;
 use berth_core::harness::{
-    HarnessApp, HarnessEnvironment, McpMask, mask_json, mcp_catalog, mcp_import, mcp_set_enabled,
+    HarnessApp, HarnessEnvironment, McpMask, ensure_required_defaults, mask_json, mcp_catalog,
+    mcp_import, mcp_set_enabled,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -174,14 +175,15 @@ fn masking_hides_secrets_and_header_maps_recursively() {
 }
 
 #[test]
-fn catalog_inserts_context_index_without_touching_harness_files() {
+fn catalog_inserts_ultracontext_without_touching_harness_files() {
     let temp = TempDir::new().unwrap();
     let db = AppDatabase::open_in_memory().unwrap();
     let env = make_env(temp.path());
     let catalog = mcp_catalog(&db, &env).unwrap();
     assert_eq!(catalog.managed.len(), 1);
     let server = &catalog.managed[0];
-    assert_eq!(server.name, "context-index");
+    assert_eq!(server.name, "ultracontext");
+    assert!(server.required);
     assert_eq!(server.transport, "http");
     assert_eq!(server.url.as_deref(), Some("http://127.0.0.1:18787/mcp"));
     assert_eq!(server.preview, "127.0.0.1");
@@ -192,6 +194,7 @@ fn catalog_inserts_context_index_without_touching_harness_files() {
     // Calling again is idempotent.
     let again = mcp_catalog(&db, &env).unwrap();
     assert_eq!(again.managed.len(), 1);
+    assert_eq!(again.managed[0].id, server.id);
 }
 
 #[test]
@@ -216,9 +219,9 @@ fn discovers_real_shapes_across_harnesses_and_projects() {
 [mcp_servers."quoted-name"]
 command = "gortex"
 args = ["mcp"]
-[mcp_servers.ultracontext]
-url = "http://127.0.0.1:18787/mcp"
-[mcp_servers.ultracontext.http_headers]
+[mcp_servers.codex-http]
+url = "https://codex.example/mcp"
+[mcp_servers.codex-http.http_headers]
 Authorization = "Bearer CODEX-SECRET"
 [mcp_servers.dotted.name]
 command = "ignored"
@@ -306,7 +309,7 @@ command = "ignored"
         "claude-http",
         "claude-stdio",
         "quoted-name",
-        "ultracontext",
+        "codex-http",
         "dotted",
         "oc-local",
         "oc-remote",
@@ -350,14 +353,15 @@ command = "ignored"
     assert_eq!(claude_stdio.configured_command.as_deref(), Some("npx"));
     assert!(!claude_stdio.masked_config.contains("SECRET-ENV"));
 
-    let codex_uc = catalog
+    let codex_http = catalog
         .unmanaged
         .iter()
-        .find(|u| u.name == "ultracontext")
+        .find(|u| u.name == "codex-http")
         .unwrap();
-    assert_eq!(codex_uc.transport, "http");
-    assert_eq!(codex_uc.harnesses, vec![HarnessApp::Codex]);
-    assert!(!codex_uc.masked_config.contains("CODEX-SECRET"));
+    assert_eq!(codex_http.transport, "http");
+    assert_eq!(codex_http.harnesses, vec![HarnessApp::Codex]);
+    assert_eq!(codex_http.url.as_deref(), Some("https://codex.example/mcp"));
+    assert!(!codex_http.masked_config.contains("CODEX-SECRET"));
 
     let oc_local = catalog
         .unmanaged
@@ -630,18 +634,19 @@ fn toggle_writes_only_installed_harnesses_and_creates_expected_files() {
     let env = make_env(home);
     let catalog = mcp_catalog(&db, &env).unwrap();
     let id = catalog.managed[0].id.clone();
-    let updated = mcp_set_enabled(&db, &env, &id, HarnessApp::ClaudeCode, true).unwrap();
-    assert_eq!(updated.managed[0].name, "context-index");
+    ensure_required_defaults(&db, &env).unwrap();
     let claude_text = fs::read_to_string(home.join(".claude.json")).unwrap();
     let claude: Value = serde_json::from_str(&claude_text).unwrap();
     assert_eq!(
-        claude["mcpServers"]["context-index"]["url"],
+        claude["mcpServers"]["ultracontext"]["url"],
         "http://127.0.0.1:18787/mcp"
     );
     for path in [".codex", ".config", ".zcode", ".gemini", ".cursor"] {
         assert!(!home.join(path).exists(), "{path} must not be created");
     }
     assert!(!home.join(".codex/config.toml").exists());
+    let error = mcp_set_enabled(&db, &env, &id, HarnessApp::ClaudeCode, false).unwrap_err();
+    assert!(error.to_string().contains("required"), "{error}");
 
     // OpenCode honors XDG config dir.
     let temp_xdg = TempDir::new().unwrap();
@@ -909,42 +914,41 @@ key = "value"
     fs::create_dir_all(temp2.path().join(".codex")).unwrap();
     write(
         &temp2.path().join(".codex/config.toml"),
-        r#"[mcp_servers.ultracontext]
-url = "http://127.0.0.1:18787/mcp"
-[mcp_servers.ultracontext.http_headers]
+        r#"[mcp_servers.codex-demo]
+url = "https://codex.example/mcp"
+[mcp_servers.codex-demo.http_headers]
 Authorization = "Bearer SECRET"
 "#,
     );
     let env2 = make_env(temp2.path());
     let catalog2 = mcp_catalog(&db2, &env2).unwrap();
     let names2: Vec<&str> = catalog2.unmanaged.iter().map(|u| u.name.as_str()).collect();
-    assert_eq!(names2, vec!["ultracontext"]);
+    assert_eq!(names2, vec!["codex-demo"]);
     let imported = mcp_import(&db2, &env2, None).unwrap();
-    assert_eq!(imported.imported, vec!["ultracontext"]);
+    assert_eq!(imported.imported, vec!["codex-demo"]);
     let catalog3 = mcp_catalog(&db2, &env2).unwrap();
     let managed = catalog3
         .managed
         .iter()
-        .find(|s| s.name == "ultracontext")
+        .find(|s| s.name == "codex-demo")
         .unwrap();
     assert!(!managed.masked_config.contains("SECRET"));
     // Toggle off removes the managed Codex table.
     let id = managed.id.clone();
     mcp_set_enabled(&db2, &env2, &id, HarnessApp::Codex, false).unwrap();
     let cleaned = fs::read_to_string(temp2.path().join(".codex/config.toml")).unwrap();
-    assert!(!cleaned.contains("ultracontext"), "{cleaned}");
+    assert!(!cleaned.contains("codex-demo"), "{cleaned}");
     assert!(!cleaned.contains("http_headers"), "{cleaned}");
-    assert!(cleaned.contains("context-index"), "{cleaned}");
 
     // Re-enabling preserves the nested http_headers sub-table shape.
     mcp_set_enabled(&db2, &env2, &id, HarnessApp::Codex, true).unwrap();
     let restored = fs::read_to_string(temp2.path().join(".codex/config.toml")).unwrap();
     assert!(
-        restored.contains("[mcp_servers.ultracontext]"),
+        restored.contains("[mcp_servers.codex-demo]"),
         "{restored}"
     );
     assert!(
-        restored.contains("[mcp_servers.ultracontext.http_headers]"),
+        restored.contains("[mcp_servers.codex-demo.http_headers]"),
         "{restored}"
     );
     assert!(
@@ -965,9 +969,25 @@ Authorization = "Bearer SECRET"
     );
     write(&home3.join(".codex/config.toml"), "model = \"keep\"\n");
     fs::create_dir_all(home3.join(".cursor/mcp.json")).unwrap();
+    insert_server(
+        &db3,
+        "rollback-demo",
+        "rollback-demo",
+        "http",
+        None,
+        Some("https://example.com/mcp"),
+        r#"{"type":"http","url":"https://example.com/mcp"}"#,
+        &[],
+    );
     let env3 = make_env(home3);
     let catalog3 = mcp_catalog(&db3, &env3).unwrap();
-    let context_id = catalog3.managed[0].id.clone();
+    let context_id = catalog3
+        .managed
+        .iter()
+        .find(|s| s.name == "rollback-demo")
+        .unwrap()
+        .id
+        .clone();
     let error = mcp_set_enabled(&db3, &env3, &context_id, HarnessApp::ClaudeCode, true);
     assert!(error.is_err());
     assert_eq!(
@@ -986,9 +1006,105 @@ Authorization = "Bearer SECRET"
     fs::create_dir_all(home4.join(".claude")).unwrap();
     fs::create_dir_all(home4.join(".cursor")).unwrap();
     fs::create_dir_all(home4.join(".cursor/mcp.json")).unwrap();
+    insert_server(
+        &db4,
+        "rollback-demo",
+        "rollback-demo",
+        "http",
+        None,
+        Some("https://example.com/mcp"),
+        r#"{"type":"http","url":"https://example.com/mcp"}"#,
+        &[],
+    );
     let env4 = make_env(home4);
     let catalog4 = mcp_catalog(&db4, &env4).unwrap();
-    let context_id = catalog4.managed[0].id.clone();
+    let context_id = catalog4
+        .managed
+        .iter()
+        .find(|s| s.name == "rollback-demo")
+        .unwrap()
+        .id
+        .clone();
     assert!(mcp_set_enabled(&db4, &env4, &context_id, HarnessApp::ClaudeCode, true).is_err());
     assert!(!home4.join(".claude.json").exists());
+}
+
+#[test]
+fn required_ultracontext_defaults_project_auth_lock_and_adopt_existing_config() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path();
+    let db = AppDatabase::open_in_memory().unwrap();
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    write(
+        &home.join(".berth/env"),
+        "ULTRACONTEXT_BASE_URL=http://127.0.0.1:19999\nULTRACONTEXT_API_KEY=uc_test_key\n",
+    );
+    write(
+        &home.join(".claude.json"),
+        r#"{
+          "mcpServers": {
+            "ultracontext": {
+              "type": "http",
+              "url": "http://127.0.0.1:19999/mcp",
+              "headers": {"Authorization": "Bearer OLD", "X-Custom": "yes"}
+            },
+            "unrelated": {"command": "keep"}
+          },
+          "keep": true
+        }"#,
+    );
+    insert_server(
+        &db,
+        "demo-id",
+        "demo",
+        "http",
+        None,
+        Some("https://demo.example/mcp"),
+        r#"{"type":"http","url":"https://demo.example/mcp"}"#,
+        &[HarnessApp::ClaudeCode, HarnessApp::Codex],
+    );
+    let env = make_env(home);
+    ensure_required_defaults(&db, &env).unwrap();
+
+    let claude: Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
+    assert_eq!(claude["keep"], true);
+    assert_eq!(claude["mcpServers"]["unrelated"]["command"], "keep");
+    assert_eq!(claude["mcpServers"]["ultracontext"]["url"], "http://127.0.0.1:19999/mcp");
+    assert_eq!(claude["mcpServers"]["ultracontext"]["headers"]["X-Custom"], "yes");
+    assert!(claude["mcpServers"].get("demo").is_none());
+
+    let codex = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+    assert!(codex.contains("[mcp_servers.ultracontext]"), "{codex}");
+    assert!(codex.contains("url = \"http://127.0.0.1:19999/mcp\""), "{codex}");
+    assert!(
+        codex.contains("[mcp_servers.ultracontext.http_headers]"),
+        "{codex}"
+    );
+    assert!(codex.contains("Authorization = \"Bearer uc_test_key\""), "{codex}");
+    assert!(!codex.contains("demo"), "{codex}");
+
+    let catalog = mcp_catalog(&db, &env).unwrap();
+    let server = catalog
+        .managed
+        .iter()
+        .find(|server| server.name == "ultracontext")
+        .unwrap();
+    assert!(server.required);
+    assert_eq!(server.variants.len(), 1);
+    assert_eq!(server.variants[0].harness, HarnessApp::ClaudeCode);
+    assert!(!server.masked_config.contains("uc_test_key"));
+    assert!(!server.masked_config.contains("Bearer OLD"));
+    assert!(server.masked_config.contains("••••"));
+    let error = mcp_set_enabled(&db, &env, &server.id, HarnessApp::ClaudeCode, false)
+        .unwrap_err();
+    assert!(error.to_string().contains("required"), "{error}");
+
+    // Idempotent re-application does not rewrite unchanged files.
+    let before = fs::metadata(home.join(".codex/config.toml")).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    ensure_required_defaults(&db, &env).unwrap();
+    let after = fs::metadata(home.join(".codex/config.toml")).unwrap().modified().unwrap();
+    assert_eq!(before, after);
 }

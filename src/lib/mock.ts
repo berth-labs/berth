@@ -322,7 +322,7 @@ const preferences: AppPreferences = {
 const health: IndexHealth = {
   status: "healthy",
   step: "ready",
-  detail: "Context Index is healthy.",
+  detail: "UltraContext is healthy.",
   apiHost: "127.0.0.1:18787",
   lastIngestAt: iso(30),
   sessionCounts: {},
@@ -335,15 +335,16 @@ const mcpCatalog: McpCatalogView = {
   installedHarnesses: harnesses,
   managed: [
     {
-      id: "context-index",
-      name: "context-index",
+      id: "ultracontext",
+      name: "ultracontext",
       transport: "http",
       command: null,
       url: "http://127.0.0.1:18787/mcp",
       preview: "127.0.0.1",
-      enabled: { "claude-code": true, codex: true, opencode: true, zcode: true, antigravity: false, cursor: false },
-      maskedConfig: '{\n  "type": "http",\n  "url": "http://127.0.0.1:18787/mcp"\n}',
+      enabled: { "claude-code": true, codex: true, opencode: true, zcode: true, antigravity: true, cursor: true },
+      maskedConfig: '{\n  "type": "http",\n  "url": "http://127.0.0.1:18787/mcp",\n  "headers": "••••"\n}',
       variants: [],
+      required: true,
     },
     {
       id: "gortex",
@@ -355,20 +356,10 @@ const mcpCatalog: McpCatalogView = {
       enabled: { "claude-code": true, codex: true, opencode: true, zcode: true, antigravity: true, cursor: true },
       maskedConfig: '{\n  "command": "gortex",\n  "args": ["mcp"],\n  "env": "••••"\n}',
       variants: [],
+      required: false,
     },
   ] satisfies McpServerView[],
   unmanaged: [
-    {
-      name: "ultracontext",
-      transport: "http",
-      preview: "127.0.0.1:18787",
-      command: null,
-      url: "http://127.0.0.1:18787/mcp",
-      harnesses: ["claude-code", "codex", "opencode", "zcode", "antigravity", "cursor"],
-      scopes: harnesses.map((h) => ({ harness: h, scope: "global" as const, projectPath: null })),
-      maskedConfig: '{\n  "type": "http",\n  "url": "http://127.0.0.1:18787/mcp",\n  "headers": "••••"\n}',
-      hasVariants: true,
-    },
     {
       name: "headroom",
       transport: "stdio",
@@ -400,18 +391,20 @@ const managedSkills: ManagedSkillView[] = [
     name: "switch",
     version: "1",
     description: "Use Berth as the harness manager for MCP servers and skills.",
-    enabled: { "claude-code": true, codex: true, opencode: true, zcode: true, antigravity: true, cursor: false },
+    enabled: { "claude-code": true, codex: true, opencode: true, zcode: true, antigravity: true, cursor: true },
     sourceHarnesses: [],
     managedPath: "/Users/demo/.berth/skills/switch",
+    required: true,
   },
   {
-    id: "skill-context-index",
-    name: "context-index",
+    id: "skill-ultracontext",
+    name: "ultracontext",
     version: "1",
-    description: "Use the Context Index MCP tools.",
-    enabled: { "claude-code": true, codex: true, opencode: true, zcode: true, antigravity: true, cursor: false },
+    description: "Use UltraContext tools to share context across harnesses.",
+    enabled: { "claude-code": true, codex: true, opencode: true, zcode: true, antigravity: true, cursor: true },
     sourceHarnesses: [],
-    managedPath: "/Users/demo/.berth/skills/context-index",
+    managedPath: "/Users/demo/.berth/skills/ultracontext",
+    required: true,
   },
   {
     id: "skill-emil",
@@ -421,6 +414,7 @@ const managedSkills: ManagedSkillView[] = [
     enabled: { "claude-code": true, codex: true, opencode: true, zcode: false, antigravity: false, cursor: false },
     sourceHarnesses: ["claude-code", "codex", "opencode"],
     managedPath: "/Users/demo/.berth/skills/emil",
+    required: false,
   },
 ];
 
@@ -636,7 +630,6 @@ export const mockInvoke = async <T,>(command: string, args?: Record<string, unkn
     case "get_index_health":
       return health as T;
     case "start_context_index":
-    case "stop_context_index":
     case "restart_context_index":
       return health as T;
     case "reindex_context_index":
@@ -806,7 +799,9 @@ export const mockInvoke = async <T,>(command: string, args?: Record<string, unkn
       } satisfies McpCatalogView as T;
     case "mcp_set_enabled": {
       mockMcpManaged = mockMcpManaged.map((s) =>
-        s.id === a.serverId ? { ...s, enabled: { ...s.enabled, [a.harness as string]: a.enabled as boolean } } : s,
+        s.id === a.serverId && !s.required
+          ? { ...s, enabled: { ...s.enabled, [a.harness as string]: a.enabled as boolean } }
+          : s,
       );
       return { managed: mockMcpManaged, unmanaged: mockMcpUnmanaged, installedHarnesses: harnesses } satisfies McpCatalogView as T;
     }
@@ -828,6 +823,7 @@ export const mockInvoke = async <T,>(command: string, args?: Record<string, unkn
             enabled: Object.fromEntries(entry.harnesses.map((h) => [h, true])),
             maskedConfig: entry.maskedConfig,
             variants: [],
+            required: false,
           },
         ];
         mockMcpUnmanaged = mockMcpUnmanaged.filter((u) => u.name !== name);
@@ -844,7 +840,9 @@ export const mockInvoke = async <T,>(command: string, args?: Record<string, unkn
       } satisfies SkillCatalogView as T;
     case "skill_set_enabled": {
       mockSkillsManaged = mockSkillsManaged.map((s) =>
-        s.id === a.skillId ? { ...s, enabled: { ...s.enabled, [a.harness as string]: a.enabled as boolean } } : s,
+        s.id === a.skillId && !s.required
+          ? { ...s, enabled: { ...s.enabled, [a.harness as string]: a.enabled as boolean } }
+          : s,
       );
       return {
         managed: mockSkillsManaged,
@@ -884,6 +882,7 @@ export const mockInvoke = async <T,>(command: string, args?: Record<string, unkn
             enabled: Object.fromEntries(entry.harnesses.map((h) => [h, true])),
             sourceHarnesses: entry.harnesses,
             managedPath: `/Users/demo/.berth/skills/${name}`,
+            required: false,
           },
         ];
       }

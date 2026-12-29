@@ -49,5 +49,26 @@
     "typescript": "^5.9.0",
     "vite": "^7.2.0",
     "vitest": "^3.2.0"
-  }
+  },
+  "description": "Local-first macOS workbench for AI coding sessions, shared context, MCP servers and skills.",
+  "license": "MIT",
+  "author": "R\u0131dvan Altun",
+  "homepage": "https://github.com/berth-labs/berth",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/berth-labs/berth.git"
+  },
+  "bugs": {
+    "url": "https://github.com/berth-labs/berth/issues"
+  },
+  "keywords": [
+    "macos",
+    "tauri",
+    "rust",
+    "ai-agents",
+    "sessions",
+    "mcp",
+    "skills",
+    "ultracontext"
+  ]
 }

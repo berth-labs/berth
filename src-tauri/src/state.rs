@@ -4,6 +4,7 @@ use berth_core::agents::{AgentRegistry, CoreResult};
 use berth_core::app::{self as core_app, RefreshReport};
 use berth_core::db::AppDatabase;
 use berth_core::environment::{AppPaths, HostEnvironment};
+use berth_core::harness;
 use berth_core::migration::{MigrationCatalog, MigrationEngine};
 use berth_core::models::*;
 use berth_core::remote::{IndexHealth, IndexPaths, IndexRuntime, IndexStatus, SessionIngest};
@@ -54,6 +55,13 @@ pub struct AppState {
     pub index_health: Arc<Mutex<IndexHealth>>,
     pub last_refresh: Arc<Mutex<Option<DateTime<Utc>>>>,
     pub refresh_lock: Arc<Mutex<()>>,
+    pub ingest_schedule: Arc<Mutex<IngestSchedule>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct IngestSchedule {
+    pub running: bool,
+    pub pending: bool,
 }
 
 impl AppState {
@@ -85,6 +93,10 @@ impl AppState {
             index_health: Arc::new(Mutex::new(initial_health)),
             last_refresh: Arc::new(Mutex::new(None)),
             refresh_lock: Arc::new(Mutex::new(())),
+            ingest_schedule: Arc::new(Mutex::new(IngestSchedule {
+                running: false,
+                pending: false,
+            })),
         })
     }
 
@@ -129,43 +141,113 @@ impl AppState {
         }
     }
 
-    /// Performs the startup Context Index preparation and initial ingest (never index refresh).
+    /// Performs startup UltraContext preparation, required defaults, and initial ingest.
+    /// Runtime failures never hide the workbench; they are reported through the health banner.
     pub fn bootstrap(&self) -> AppStatus {
         self.set_startup("loading", None);
         let ensure_result = {
             match self.runtime.lock() {
                 Ok(mut rt) => rt.ensure_ready(),
-                Err(_) => Err(berth_core::agents::CoreError::msg("Local index state is unavailable")),
+                Err(_) => Err(berth_core::agents::CoreError::msg(
+                    "UltraContext state is unavailable",
+                )),
             }
         };
-        let health = self
+        let mut health = self
             .runtime
             .lock()
             .map(|rt| rt.health())
             .unwrap_or_else(|_| IndexHealth::default());
-        self.set_health(health.clone());
-        match ensure_result {
-            Ok(healthy) if healthy.status == IndexStatus::Healthy => {
-                let ingest_warning = match self.ingest.ingest_new_sessions() {
-                    Ok(_) => None,
-                    Err(error) => Some(format!(
-                        "The Context Index is running, but sessions could not be published: {error}"
-                    )),
-                };
-                self.set_startup("ready", ingest_warning);
-            }
-            Ok(_) => {
-                self.set_startup("blocked", Some(health.detail.clone()));
-            }
-            Err(error) => {
-                let detail = health.detail.clone();
-                self.set_startup(
-                    "blocked",
-                    Some(if detail.is_empty() { error.to_string() } else { detail }),
-                );
-            }
+        if ensure_result.is_err() && health.status != IndexStatus::Failed {
+            health = IndexHealth::new(IndexStatus::Failed, health.step.clone(), "UltraContext is unavailable.");
         }
+        self.set_health(health.clone());
+        let mut warnings: Vec<String> = Vec::new();
+        if health.status == IndexStatus::Healthy {
+            self.spawn_ingest();
+        } else if ensure_result.is_err() {
+            warnings.push(health.detail.clone());
+        }
+        if let Err(error) = harness::ensure_required_defaults(&self.db, &self.environment) {
+            let message = format!("Required UltraContext defaults could not be applied: {error}");
+            self.ingest.record_error(&message);
+            warnings.push(message);
+        }
+        self.set_startup("ready", warnings.into_iter().next());
         self.status_snapshot()
+    }
+
+    pub fn sync_required_defaults(&self) -> CoreResult<()> {
+        harness::ensure_required_defaults(&self.db, &self.environment)
+    }
+
+    pub fn after_runtime_ready(&self) {
+        if let Err(error) = self.sync_required_defaults() {
+            self.ingest.record_error(&format!(
+                "Required UltraContext defaults could not be applied: {error}"
+            ));
+        }
+        self.spawn_ingest();
+    }
+
+    /// Starts session publishing in the background without blocking the UI. Repeated requests
+    /// coalesce into a follow-up pass when work is already running.
+    pub fn spawn_ingest(&self) -> bool {
+        if self.environment.variables.contains_key("BERTH_HOME") {
+            return false;
+        }
+        let should_spawn = {
+            let Ok(mut schedule) = self.ingest_schedule.lock() else {
+                return false;
+            };
+            schedule.pending = true;
+            if schedule.running {
+                false
+            } else {
+                schedule.running = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return false;
+        }
+        let ingest = Arc::clone(&self.ingest);
+        let health = Arc::clone(&self.index_health);
+        let schedule = Arc::clone(&self.ingest_schedule);
+        std::thread::spawn(move || loop {
+            let run = {
+                match schedule.lock() {
+                    Ok(mut state) => {
+                        if !state.pending {
+                            state.running = false;
+                            false
+                        } else {
+                            state.pending = false;
+                            true
+                        }
+                    }
+                    Err(_) => false,
+                }
+            };
+            if !run {
+                break;
+            }
+            match ingest.ingest_new_sessions() {
+                Ok(counts) => {
+                    if let Ok(mut current) = health.lock() {
+                        current.last_ingest_at = Some(Utc::now());
+                        current.session_counts =
+                            counts.into_iter().filter(|(_, count)| *count > 0).collect();
+                    }
+                }
+                Err(error) => {
+                    ingest.record_error(&format!(
+                        "UltraContext is running, but sessions could not be published: {error}"
+                    ));
+                }
+            }
+        });
+        true
     }
 
     pub fn migration_engine(&self) -> MigrationEngine {
@@ -186,6 +268,9 @@ impl AppState {
         let report = core_app::refresh_index(&self.environment, &self.db, &self.registry, Some(progress));
         if let Ok(mut guard) = self.last_refresh.lock() {
             *guard = Some(report.finished_at);
+        }
+        if self.health().status == IndexStatus::Healthy {
+            self.spawn_ingest();
         }
         report
     }

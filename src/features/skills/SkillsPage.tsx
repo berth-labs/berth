@@ -127,6 +127,7 @@ export function SkillsPage() {
   };
 
   const handleToggle = (skill: ManagedSkillView, harness: HarnessApp, enabled: boolean) => {
+    if (skill.required) return;
     if (!saving.start(skill.id)) return;
     setEnabled.mutate(
       { skillId: skill.id, harness, enabled },
