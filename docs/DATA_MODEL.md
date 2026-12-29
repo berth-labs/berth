@@ -34,7 +34,7 @@
 The metadata key `berth_origin` (`{agent, id}`) marks every migrated session. Older OpenCode copies
 that still carry `claude_code_origin` remain detectable.
 
-## Local index (SQLite with FTS5, `~/Library/Application Support/Berth/berth.sqlite`)
+## App database (SQLite with FTS5, `~/Library/Application Support/Berth/berth.sqlite`)
 | Table | Purpose |
 |---|---|
 | `installation` | Last discovery result per agent (JSON) |
@@ -50,3 +50,10 @@ that still carry `claude_code_origin` remain detectable.
 
 Foreign keys cascade from `migration_job`. Job rows use an upsert, never `INSERT OR REPLACE`, because REPLACE would
 delete the child history. The index is a cache: it can be rebuilt from the source files at any time.
+
+## UltraContext runtime (`~/.berth`)
+- `~/.berth/env` — client env (`ULTRACONTEXT_BASE_URL`, `ULTRACONTEXT_API_KEY`) and daemon defaults.
+- `~/.berth/index/` — Docker Compose stack (`docker-compose.yml`), downloaded UltraContext `src/`, `schema/init.sql`, `config/.env` and Postgres `db/`.
+- `~/.berth/ultracontext/` — locally installed pinned UltraContext CLI (`node_modules/ultracontext/...`).
+- `~/.berth/ingest-state.json` — per-session context id, last message count and update timestamp.
+- `~/.berth/skills/` — managed skills (`ultracontext`, `switch` are required built-ins).

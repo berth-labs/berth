@@ -16,12 +16,46 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-and-test:
-    # The "Release vX.Y.Z" commit that scripts/release.sh pushes to main is skipped here: its tag starts
-    # the Release workflow, which runs this pipeline itself.
-    if: >-
-      !(github.event_name == 'push' && github.ref == 'refs/heads/main'
-        && startsWith(github.event.head_commit.message, 'Release v'))
+  test:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Rust toolchain
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          rustc --version
+          cargo --version
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-test-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-test-
+      - name: Install JS dependencies
+        run: npm ci
+      - name: Typecheck
+        run: npx tsc --noEmit
+      - name: Renderer tests
+        run: npm test
+      - name: Core tests
+        run: cargo test -p berth-core
+      - name: Workspace check
+        run: cargo check --workspace
+
+  build:
+    needs: test
+    # Dependabot bump PRs only run the test job; full app bundling/smoke is kept for
+    # human pull requests so automated bumps cannot exhaust macOS runner capacity.
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -34,16 +68,18 @@ jobs:
         run: |
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           rustc --version
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-build-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-build-
       - name: Install JS dependencies
         run: npm ci
-      - name: Typecheck
-        run: npx tsc --noEmit
-      - name: Renderer tests
-        run: npm test
-      - name: Core tests
-        run: cargo test -p berth-core
-      - name: Workspace check
-        run: cargo check --workspace
       - name: Bundle app (universal, ad-hoc signed)
         env:
           TAURI_TARGET: universal-apple-darwin
@@ -53,5 +89,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: Berth-app
-          path: build/Berth-*.zip
+          path: |
+            build/Berth-*.zip
+            build/Berth-*.zip.sha256
           retention-days: 7

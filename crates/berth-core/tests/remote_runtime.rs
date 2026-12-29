@@ -1,8 +1,11 @@
 use chrono::{TimeZone, Utc};
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use std::io::Write as IoWrite;
 use berth_core::agents::{AgentRegistry, CoreError, CoreResult};
 use berth_core::remote::{
     DaemonProcess, IndexHTTPClient, IndexHealth, IndexPaths, IndexProcessRunner, IndexRuntime,
-    IndexSecrets, IndexStatus, LiveIndexProcessRunner, ProcessResult, SessionIngest, redact,
+    IndexSecrets, IndexStatus, LiveIndexProcessRunner, ProcessResult, SessionIngest, redact, ULTRACONTEXT_CLI_VERSION, ULTRACONTEXT_STACK_URL,
 };
 use berth_core::{
     AgentKind, ContentPart, FileReference, HostEnvironment, Message, MessageRole, SessionSummary,
@@ -155,6 +158,18 @@ impl IndexProcessRunner for FakeRunner {
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_default();
+        if file_name == "npm" {
+            if let Some(position) = arguments.iter().position(|argument| argument == "--prefix") {
+                if let Some(prefix) = arguments.get(position + 1) {
+                    let entry = Path::new(prefix)
+                        .join("node_modules/ultracontext/dist/cli/sdk-sync.mjs");
+                    if let Some(parent) = entry.parent() {
+                        fs::create_dir_all(parent).unwrap();
+                    }
+                    fs::write(entry, "// fake cli").unwrap();
+                }
+            }
+        }
         let exit_code = if file_name == "docker" && arguments == ["info"] {
             self.state.docker_info_exit.load(Ordering::SeqCst)
         } else if file_name == "kiri" && arguments == ["engine".to_string(), "start".to_string()] {
@@ -253,6 +268,9 @@ impl IndexHTTPClient for FakeHTTP {
             api_key: api_key.to_string(),
             body: Vec::new(),
         });
+        if url.contains("github.com") {
+            return Ok((200, stack_archive()));
+        }
         let status = self.state.get_status.load(Ordering::SeqCst);
         if status == 0 {
             return Err(CoreError::msg("network unavailable"));
@@ -267,6 +285,9 @@ impl IndexHTTPClient for FakeHTTP {
             api_key: api_key.to_string(),
             body: body.to_vec(),
         });
+        if url.ends_with("/v1/keys") {
+            return Ok((200, br#"{"key":"uc_live_generated"}"#.to_vec()));
+        }
         if url.ends_with("/contexts") {
             let status = self.state.context_status.load(Ordering::SeqCst);
             if (200..300).contains(&status) {
@@ -279,6 +300,44 @@ impl IndexHTTPClient for FakeHTTP {
         let status = self.state.batch_status.load(Ordering::SeqCst);
         Ok((status, b"{}".to_vec()))
     }
+}
+
+
+fn append_archive_file(builder: &mut tar::Builder<GzEncoder<Vec<u8>>>, path: &str, content: &str) {
+    let data = content.as_bytes();
+    let mut header = tar::Header::new_gnu();
+    header.set_size(data.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder.append_data(&mut header, path, data).unwrap();
+}
+
+fn stack_archive() -> Vec<u8> {
+    let encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let mut builder = tar::Builder::new(encoder);
+    let root = "ultracontext-fb93eb8d966f0b4119698b37ea524ff9144c4caf";
+    append_archive_file(
+        &mut builder,
+        &format!("{root}/package.json"),
+        r#"{"name":"ultracontext-monorepo","private":true}"#,
+    );
+    append_archive_file(
+        &mut builder,
+        &format!("{root}/pnpm-workspace.yaml"),
+        "packages:\n  - \"apps/*\"\n",
+    );
+    append_archive_file(
+        &mut builder,
+        &format!("{root}/apps/api/package.json"),
+        r#"{"name":"ultracontext-api"}"#,
+    );
+    append_archive_file(
+        &mut builder,
+        &format!("{root}/apps/postgres/init.sql"),
+        "CREATE TABLE IF NOT EXISTS projects (id BIGSERIAL PRIMARY KEY);\n",
+    );
+    let encoder = builder.into_inner().unwrap();
+    encoder.finish().unwrap()
 }
 
 fn runtime_fixture() -> (
@@ -392,7 +451,7 @@ fn secrets_parse_env_and_prefer_config_values() {
 
     write_file(&paths.client_env(), "CONTEXT_INDEX_BASE_URL=http://[bad\n");
     let error = IndexSecrets::load(&paths).unwrap_err();
-    assert_eq!(error.to_string(), "Context Index URL is invalid.");
+    assert_eq!(error.to_string(), "UltraContext URL is invalid.");
 }
 
 #[test]
@@ -415,7 +474,7 @@ fn isolated_home_skips_runtime_entirely() {
     assert_eq!(health.step, "isolated");
     assert_eq!(
         health.detail,
-        "Isolated home skips the Context Index runtime."
+        "Isolated home skips UltraContext."
     );
     assert!(runner.calls().is_empty());
     assert!(runner.spawns().is_empty());
@@ -429,14 +488,14 @@ fn ensure_ready_migrates_runtime_starts_daemon_once_and_stops_it() {
     let health = runtime.ensure_ready().unwrap();
     assert_eq!(health.status, IndexStatus::Healthy);
     assert_eq!(health.step, "ready");
-    assert_eq!(health.detail, "Context Index is healthy.");
+    assert_eq!(health.detail, "UltraContext is healthy.");
     assert_eq!(health.api_host, "127.0.0.1:18787");
     assert!(health.last_ingest_at.is_none());
     assert!(health.session_counts.is_empty());
     assert!(
         health
             .log_excerpt
-            .contains("Migrated Context Index files into")
+            .contains("Migrated UltraContext files into")
     );
     assert!(!health.log_excerpt.contains("uc_secret_test"));
     assert!(!health.log_excerpt.contains("admin_secret"));
@@ -524,7 +583,7 @@ fn ensure_ready_migrates_runtime_starts_daemon_once_and_stops_it() {
     let stopped = runtime.stop().unwrap();
     assert_eq!(stopped.status, IndexStatus::Stopped);
     assert_eq!(stopped.step, "stop");
-    assert_eq!(stopped.detail, "Context Index stopped.");
+    assert_eq!(stopped.detail, "UltraContext stopped.");
     assert_eq!(runtime.daemon_pid(), None);
     assert_eq!(runner.terminate_count(), 1);
     let calls = runner.calls();
@@ -562,7 +621,7 @@ fn daemon_that_exited_is_replaced_on_next_ensure_ready() {
 }
 
 #[test]
-fn missing_install_fails_health_without_running_commands() {
+fn fresh_install_requires_node_and_npm() {
     let root = tempdir().unwrap();
     let home = root.path().join("home");
     fs::create_dir_all(&home).unwrap();
@@ -572,17 +631,13 @@ fn missing_install_fails_health_without_running_commands() {
     let http = Arc::new(FakeHTTP::new());
     let mut runtime = make_runtime(environment, paths.clone(), runner.clone(), http.clone());
     let error = runtime.ensure_ready().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("Context Index is not installed at")
-    );
+    assert!(error.to_string().contains("Node.js 22"), "{error}");
     let health = runtime.health();
     assert_eq!(health.status, IndexStatus::Failed);
-    assert_eq!(health.step, "install");
+    assert_eq!(health.step, "cli");
     assert!(runner.calls().is_empty());
     assert!(runner.spawns().is_empty());
-    assert!(http.requests().is_empty());
+    assert!(!http.requests().is_empty());
 }
 
 #[test]
@@ -598,7 +653,7 @@ fn stop_without_install_is_stopped_and_terminates_no_daemon() {
     let stopped = runtime.stop().unwrap();
     assert_eq!(stopped.status, IndexStatus::Stopped);
     assert_eq!(stopped.step, "stop");
-    assert_eq!(stopped.detail, "Context Index is not installed.");
+    assert_eq!(stopped.detail, "UltraContext is not installed.");
     assert!(runner.calls().is_empty());
 }
 
@@ -880,12 +935,9 @@ fn publish_posts_context_and_message_batches_with_auth() {
     );
     assert_eq!(items[3]["content"]["message"], "/tmp/a.txt\nsee file");
 
-    let state: BTreeMap<String, String> =
+    let state: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(paths.ingest_state()).unwrap()).unwrap();
-    assert_eq!(
-        state.get("claude-code:orig-1").map(String::as_str),
-        Some("ctx-1")
-    );
+    assert_eq!(state["claude-code:orig-1"]["contextId"], "ctx-1");
 
     // Publishing the same session again reuses the stored context id with no new requests.
     let again = ingest.publish(&session, &messages).unwrap();
@@ -925,13 +977,10 @@ fn publish_posts_context_and_message_batches_with_auth() {
             .all(|request| request.api_key == "uc_ingest_key")
     );
 
-    let state: BTreeMap<String, String> =
+    let state: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(paths.ingest_state()).unwrap()).unwrap();
-    assert_eq!(state.len(), 2);
-    assert_eq!(
-        state.get("opencode:orig-2").map(String::as_str),
-        Some("ctx-2")
-    );
+    assert_eq!(state.as_object().unwrap().len(), 2);
+    assert_eq!(state["opencode:orig-2"]["contextId"], "ctx-2");
 }
 
 #[test]
@@ -942,12 +991,9 @@ fn publish_with_no_messages_still_creates_context() {
     assert_eq!(context_id, "ctx-1");
     assert_eq!(http.requests().len(), 1);
     assert_eq!(http.requests()[0].url, "http://127.0.0.1:19999/contexts");
-    let state: BTreeMap<String, String> =
+    let state: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(paths.ingest_state()).unwrap()).unwrap();
-    assert_eq!(
-        state.get("codex:orig-empty").map(String::as_str),
-        Some("ctx-1")
-    );
+    assert_eq!(state["codex:orig-empty"]["contextId"], "ctx-1");
 }
 
 #[test]
@@ -964,15 +1010,15 @@ fn publish_reports_context_and_batch_rejections_without_saving_state() {
 
     http.set_context_status(401);
     let error = ingest.publish(&session, &messages).unwrap_err();
-    assert_eq!(error.to_string(), "Context Index rejected a new context.");
+    assert_eq!(error.to_string(), "UltraContext rejected a new context.");
     assert_eq!(http.requests().len(), 1);
     assert!(!paths.ingest_state().exists());
 
     http.set_context_status(200);
     http.set_batch_status(500);
     let error = ingest.publish(&session, &messages).unwrap_err();
-    assert_eq!(error.to_string(), "Context Index rejected message batch.");
-    assert_eq!(http.requests().len(), 3);
+    assert_eq!(error.to_string(), "UltraContext rejected a message batch.");
+    assert_eq!(http.requests().len(), 5);
     assert!(!paths.ingest_state().exists());
 }
 
@@ -1125,4 +1171,192 @@ s.serve_forever()
 
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn network_install_downloads_stack_installs_cli_provisions_key_and_starts_node_daemon() {
+    let root = tempdir().unwrap();
+    let home = root.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let bin = root.path().join("bin");
+    write_executable(&bin.join("node"));
+    write_executable(&bin.join("npm"));
+    write_executable(&bin.join("docker"));
+    write_executable(&bin.join("docker-compose"));
+    let mut variables = BTreeMap::new();
+    variables.insert("PATH".to_string(), bin.to_string_lossy().to_string());
+    let environment = HostEnvironment::new(home.clone(), variables);
+    let paths = IndexPaths::standard(&environment);
+    let runner = Arc::new(FakeRunner::new());
+    let http = Arc::new(FakeHTTP::new());
+    let mut runtime = make_runtime(environment, paths.clone(), runner.clone(), http.clone());
+
+    let health = runtime.ensure_ready().unwrap();
+    assert_eq!(health.status, IndexStatus::Healthy);
+    assert_eq!(health.step, "ready");
+    assert_eq!(health.detail, "UltraContext is healthy.");
+
+    assert!(paths.source_directory().join("Dockerfile.api").is_file());
+    assert!(paths.source_directory().join("package.json").is_file());
+    assert!(paths.schema_file().is_file());
+    let compose = fs::read_to_string(paths.compose_file()).unwrap();
+    assert!(compose.contains(&paths.database_directory().to_string_lossy().to_string()));
+    assert!(compose.contains(&paths.schema_file().to_string_lossy().to_string()));
+    let config = fs::read_to_string(paths.config_env()).unwrap();
+    assert!(config.contains("POSTGRES_PASSWORD="));
+    assert!(config.contains("ULTRACONTEXT_ADMIN_KEY="));
+    assert!(config.contains("ULTRACONTEXT_BASE_URL=http://127.0.0.1:18787"));
+    let client = fs::read_to_string(paths.client_env()).unwrap();
+    assert!(client.contains("ULTRACONTEXT_API_KEY=uc_live_generated"));
+    assert!(paths.cli_sync_entry().is_file());
+    assert!(!paths.api_key_pending_marker().exists());
+
+    let calls = runner.calls();
+    let npm_call = calls
+        .iter()
+        .find(|call| call.executable.ends_with("npm"))
+        .expect("npm install call");
+    assert!(npm_call.arguments.contains(&"--ignore-scripts".to_string()));
+    assert!(npm_call
+        .arguments
+        .contains(&format!("ultracontext@{ULTRACONTEXT_CLI_VERSION}").to_string()));
+    assert!(calls.iter().any(|call| call.executable.ends_with("docker") && call.arguments == ["info"]));
+    assert!(calls
+        .iter()
+        .any(|call| call.executable.ends_with("docker-compose")
+            && call.arguments.ends_with(&["up".to_string(), "-d".to_string()])));
+
+    let spawns = runner.spawns();
+    assert_eq!(spawns.len(), 1);
+    assert_eq!(spawns[0].executable, bin.join("node"));
+    assert_eq!(
+        spawns[0].arguments,
+        vec![
+            paths.cli_sync_entry().to_string_lossy().to_string(),
+            "--daemon".to_string()
+        ]
+    );
+    assert_eq!(
+        spawns[0].environment.get("ULTRACONTEXT_API_KEY").map(String::as_str),
+        Some("uc_live_generated")
+    );
+    assert_eq!(
+        spawns[0].environment.get("DAEMON_BOOTSTRAP_MODE").map(String::as_str),
+        Some("all")
+    );
+
+    let requests = http.requests();
+    assert!(requests.iter().any(|request| request.url == ULTRACONTEXT_STACK_URL));
+    let key_request = requests
+        .iter()
+        .find(|request| request.url == "http://127.0.0.1:18787/v1/keys")
+        .expect("key provisioning request");
+    let config_map: BTreeMap<String, String> = config
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    assert_eq!(
+        key_request.api_key,
+        config_map.get("ULTRACONTEXT_ADMIN_KEY").cloned().unwrap()
+    );
+    assert!(requests
+        .iter()
+        .any(|request| request.url == "http://127.0.0.1:18787/mcp"
+            && request.api_key == "uc_live_generated"));
+}
+
+#[test]
+fn ensure_ready_requires_node_when_cli_cannot_be_installed() {
+    let root = tempdir().unwrap();
+    let home = root.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let environment = HostEnvironment::new(home, BTreeMap::new());
+    let paths = IndexPaths::standard(&environment);
+    let runner = Arc::new(FakeRunner::new());
+    let http = Arc::new(FakeHTTP::new());
+    let mut runtime = make_runtime(environment, paths, runner, http);
+    let error = runtime.ensure_ready().unwrap_err();
+    assert!(error.to_string().contains("Node.js 22"), "{error}");
+    let health = runtime.health();
+    assert_eq!(health.status, IndexStatus::Failed);
+    assert_eq!(health.step, "cli");
+}
+
+#[test]
+fn ingest_new_sessions_appends_messages_when_a_session_grows() {
+    let root = tempdir().unwrap();
+    let home = root.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let environment = HostEnvironment::new(home.clone(), BTreeMap::new());
+    let paths = IndexPaths::standard(&environment);
+    write_file(
+        &paths.client_env(),
+        "ULTRACONTEXT_BASE_URL=http://127.0.0.1:19999\nULTRACONTEXT_API_KEY=uc_ingest_key\n",
+    );
+    let project = home.join(".claude/projects/-Users-test-my-app");
+    fs::create_dir_all(&project).unwrap();
+    let session_path = project.join("11111111-1111-4111-8111-111111111111.jsonl");
+    let first = "{\"parentUuid\":null,\"isSidechain\":false,\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"First prompt\"},\"uuid\":\"u1\",\"timestamp\":\"2026-01-01T10:00:01.000Z\",\"cwd\":\"/Users/test/my-app\",\"sessionId\":\"11111111-1111-4111-8111-111111111111\"}\n{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-test\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"First answer\"}]},\"uuid\":\"a1\",\"timestamp\":\"2026-01-01T10:00:02.000Z\",\"cwd\":\"/Users/test/my-app\",\"sessionId\":\"11111111-1111-4111-8111-111111111111\"}\n";
+    fs::write(&session_path, first).unwrap();
+
+    let registry = Arc::new(AgentRegistry::standard(&environment));
+    let http = Arc::new(FakeHTTP::new());
+    let ingest = SessionIngest::new(environment.clone(), paths.clone(), http.clone(), registry);
+
+    let counts = ingest.ingest_new_sessions().unwrap();
+    assert_eq!(counts.get("claude-code"), Some(&1));
+    let requests = http.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].url, "http://127.0.0.1:19999/contexts");
+    assert_eq!(requests[1].url, "http://127.0.0.1:19999/contexts/ctx-1");
+    let state: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(paths.ingest_state()).unwrap()).unwrap();
+    let entry = &state["claude-code:11111111-1111-4111-8111-111111111111"];
+    assert_eq!(entry["contextId"], "ctx-1");
+    assert_eq!(entry["messageCount"], 2);
+
+    let appended = "{\"parentUuid\":\"a1\",\"isSidechain\":false,\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Second prompt\"},\"uuid\":\"u2\",\"timestamp\":\"2026-01-01T10:00:03.000Z\",\"cwd\":\"/Users/test/my-app\",\"sessionId\":\"11111111-1111-4111-8111-111111111111\"}\n";
+    {
+        let mut file = fs::OpenOptions::new().append(true).open(&session_path).unwrap();
+        file.write_all(appended.as_bytes()).unwrap();
+    }
+
+    let counts = ingest.ingest_new_sessions().unwrap();
+    assert_eq!(counts.get("claude-code"), Some(&1));
+    let requests = http.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2].method, "POST");
+    assert_eq!(requests[2].url, "http://127.0.0.1:19999/contexts/ctx-1");
+    let batch: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
+    let items = batch.as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["content"]["message"], "Second prompt");
+    let state: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(paths.ingest_state()).unwrap()).unwrap();
+    assert_eq!(
+        state["claude-code:11111111-1111-4111-8111-111111111111"]["messageCount"],
+        3
+    );
+
+    // Unchanged session produces no further requests.
+    ingest.ingest_new_sessions().unwrap();
+    assert_eq!(http.requests().len(), 3);
+}
+
+#[test]
+fn publish_strips_nul_characters_that_postgres_jsonb_rejects() {
+    let (_root, _environment, _paths, http, ingest) = ingest_fixture();
+    let session = sample_session("orig-nul", AgentKind::ClaudeCode);
+    let messages = vec![make_message(
+        &session.id,
+        0,
+        MessageRole::User,
+        vec![ContentPart::text("before\u{0}after")],
+        None,
+    )];
+    ingest.publish(&session, &messages).unwrap();
+    let requests = http.requests();
+    let batch: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(batch[0]["content"]["message"], "beforeafter");
 }

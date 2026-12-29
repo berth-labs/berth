@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 VERSION="$1"
-REPO="${GITHUB_REPOSITORY:-ridvanaltun/Berth}"
+REPO="${GITHUB_REPOSITORY:-berth-labs/berth}"
 OWNER="${REPO%%/*}"
 ZIP="dist/Berth-$VERSION.zip"
 SHA="$(cut -d' ' -f1 "$ZIP.sha256")"
@@ -25,7 +25,7 @@ $SECTION
 With [Homebrew](https://brew.sh):
 
 \`\`\`bash
-brew tap ${OWNER}/berth https://github.com/$REPO
+brew tap ${OWNER}/berth
 brew install --cask ${OWNER}/berth/berth
 \`\`\`
 

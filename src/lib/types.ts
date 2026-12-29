@@ -433,6 +433,7 @@ export interface McpServerView {
   enabled: Record<string, boolean>;
   maskedConfig: string;
   variants: McpVariantView[];
+  required: boolean;
 }
 export interface UnmanagedMcpView {
   name: string;
@@ -492,6 +493,7 @@ export interface ManagedSkillView {
   enabled: Record<string, boolean>;
   sourceHarnesses: HarnessApp[];
   managedPath: string;
+  required: boolean;
 }
 export interface SkillCatalogView {
   managed: ManagedSkillView[];

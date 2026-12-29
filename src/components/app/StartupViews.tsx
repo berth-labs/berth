@@ -5,7 +5,7 @@ import { BrandMark } from "@/components/app/BrandMark";
 import { Callout } from "@/components/app/StateViews";
 import { Button } from "@/components/ui/button";
 
-export function StartupLoading({ detail = "Opening the local index." }: { detail?: string }) {
+export function StartupLoading({ detail = "Starting UltraContext." }: { detail?: string }) {
   return (
     <div className="flex h-full flex-col items-center justify-center gap-3 bg-background">
       <BrandMark size={52} />
@@ -26,7 +26,7 @@ export function StartupFailed({ message, onRetry }: { message: string | null; on
           <BrandMark size={32} />
           <div>
             <div className="text-[15px] font-semibold">Berth could not start</div>
-            <div className="text-[12px] text-muted-foreground">The local index could not be opened.</div>
+            <div className="text-[12px] text-muted-foreground">The local database could not be opened.</div>
           </div>
         </div>
         <Callout tone="error" title="Startup error">
@@ -71,13 +71,13 @@ export function StartupBlocked({
           <BrandMark size={40} />
           <div>
             <div className="text-[16px] font-semibold tracking-[-0.01em]">
-              {settingUp ? "Setting up the local index" : "Local index unavailable"}
+              {settingUp ? "Setting up UltraContext" : "UltraContext unavailable"}
             </div>
-            <div className="text-[12px] text-muted-foreground">Berth keeps an index at ~/.berth.</div>
+            <div className="text-[12px] text-muted-foreground">Berth uses UltraContext at ~/.berth to share context across harnesses.</div>
           </div>
         </div>
         <Callout tone={settingUp ? "info" : "warning"} title={settingUp ? "Preparing" : "Setup needed"}>
-          <span className="selectable break-words">{health?.detail || "The local Context Index has not been checked yet."}</span>
+          <span className="selectable break-words">{health?.detail || "UltraContext has not been checked yet."}</span>
         </Callout>
         {health?.step && health.step !== "idle" && (
           <div className="text-[11px] text-muted-foreground">

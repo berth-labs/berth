@@ -55,8 +55,7 @@ copies and flags conflicts. Unmanaged skills migrate by review-then-bulk-migrate
 adopting matching harness copies with sidecars/backups and never overwriting conflicts.
 
 ## D-09 · Local Context Index requirement (2026-12-29)
-The app requires the local Context Index under `~/.berth/` (or `BERTH_HOME`). Isolated `BERTH_HOME` runs
-skip the runtime. The runtime process/HTTP layer and session ingest live in the remote module with
+Superseded by D-13. The runtime process/HTTP layer and session ingest live in the remote module with
 injectable process/HTTP ports for tests; secrets stay in files and are redacted from logs.
 
 ## D-10 · Brand and interface system (2026-12-29)
@@ -74,6 +73,21 @@ from other app identities.
 
 ## D-12 · Testing (2026-12-29)
 Core behaviour is covered by Rust tests (`cargo test -p berth-core`): adapters, migration engine/backup/
-validation, harness discovery/codecs/migration, context redaction/copy, and the Context Index runtime with
+validation, harness discovery/codecs/migration, context redaction/copy, and the UltraContext runtime with
 fake process/HTTP ports. Pure renderer helpers and the Sessions turn builder/workspace are covered by Vitest
 (`npm test`). Bundled-app smoke tests run on an isolated demo home.
+
+## D-13 · UltraContext is the required default; migration stays for native moves (2026-12-29)
+Berth treats UltraContext as a required, always-on shared context layer so switching harnesses no longer
+requires manually moving context or skills. On first setup Berth downloads a pinned UltraContext stack
+archive and CLI into `~/.berth` (reusing an existing local runtime/env when present), generates local
+secrets when absent, starts the Docker/Kiri Compose stack, provisions the API key, verifies `/health` and
+`/mcp`, and manages the real UltraContext daemon. Normal launches show the full UI with a persistent required
+banner when any stage fails; isolated `BERTH_HOME` test/demo runs skip the runtime.
+The required `ultracontext` MCP server (HTTP URL + bearer auth from env, masked in every view) and the
+built-in `ultracontext` and `switch` skills replace `context-index` and are auto-projected only into
+installed harnesses, with backups, adoption of existing unmanaged `ultracontext` configs, and locked
+toggles. Other catalog items remain user-managed. Sessions are published on bootstrap, every refresh or
+auto-scan, and migrations; growing sessions append new messages to their existing UltraContext context.
+No Stop control is exposed. Native Migration remains available when a session itself should move into
+another agent.

@@ -57,6 +57,8 @@ pub struct ManagedSkillView {
     pub enabled: BTreeMap<String, bool>,
     pub source_harnesses: Vec<HarnessApp>,
     pub managed_path: String,
+    #[serde(default)]
+    pub required: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,23 +132,28 @@ pub fn skills_root(env: &HostEnvironment) -> PathBuf {
     env.home_directory.join(".berth/skills")
 }
 
-pub fn register_builtins(db: &AppDatabase, env: &HostEnvironment) -> CoreResult<()> {
-    ensure_schema(db)?;
-    let root = skills_root(env);
-    fs::create_dir_all(&root)?;
-    write_builtin_skill(
-        &root,
+const BUILTIN_SKILLS: [(&str, &str); 2] = [
+    (
         "switch",
         "# switch\nUse Berth as the harness manager for MCP servers and skills.",
-    )?;
-    write_builtin_skill(
-        &root,
-        "context-index",
-        "# context-index\nUse the Context Index MCP tools `list_contexts`, `get_context_messages`, and `get_recent_activity`.\nDo not embed API keys in prompts or files.",
-    )?;
+    ),
+    (
+        "ultracontext",
+        "# ultracontext\nUse the UltraContext MCP tools `list_contexts`, `get_context_messages`, and `get_recent_activity` to share context across harnesses.\nDo not embed API keys in prompts or files.",
+    ),
+];
+
+pub fn register_builtins(db: &AppDatabase, env: &HostEnvironment) -> CoreResult<()> {
+    ensure_schema(db)?;
+    migrate_builtin_names(db)?;
+    let root = skills_root(env);
+    fs::create_dir_all(&root)?;
+    for (name, body) in BUILTIN_SKILLS {
+        write_builtin_skill(&root, name, body)?;
+    }
     let existing = load_skill_records(db)?;
     let existing_names: HashSet<String> = existing.into_iter().map(|s| s.name).collect();
-    for name in ["switch", "context-index"] {
+    for (name, _) in BUILTIN_SKILLS {
         if existing_names.contains(name) {
             continue;
         }
@@ -170,18 +177,14 @@ pub fn register_builtins(db: &AppDatabase, env: &HostEnvironment) -> CoreResult<
 /// explicit repair/stamp operation.
 fn ensure_builtins_present(db: &AppDatabase, env: &HostEnvironment) -> CoreResult<()> {
     ensure_schema(db)?;
+    migrate_builtin_names(db)?;
     let root = skills_root(env);
     fs::create_dir_all(&root)?;
-    for (name, body) in [
-        (
-            "switch",
-            "# switch\nUse Berth as the harness manager for MCP servers and skills.",
-        ),
-        (
-            "context-index",
-            "# context-index\nUse the Context Index MCP tools `list_contexts`, `get_context_messages`, and `get_recent_activity`.\nDo not embed API keys in prompts or files.",
-        ),
-    ] {
+    let legacy_dir = root.join("context-index");
+    if legacy_dir.join(SIDECAR_NAME).is_file() {
+        let _ = remove_path_if_exists(&legacy_dir);
+    }
+    for (name, body) in BUILTIN_SKILLS {
         let dir = root.join(name);
         fs::create_dir_all(&dir)?;
         let skill_path = dir.join("SKILL.md");
@@ -195,7 +198,7 @@ fn ensure_builtins_present(db: &AppDatabase, env: &HostEnvironment) -> CoreResul
     }
     let existing = load_skill_records(db)?;
     let existing_names: HashSet<String> = existing.into_iter().map(|s| s.name).collect();
-    for name in ["switch", "context-index"] {
+    for (name, _) in BUILTIN_SKILLS {
         if existing_names.contains(name) {
             continue;
         }
@@ -212,6 +215,35 @@ fn ensure_builtins_present(db: &AppDatabase, env: &HostEnvironment) -> CoreResul
         save_skill(db, &record)?;
     }
     Ok(())
+}
+
+fn migrate_builtin_names(db: &AppDatabase) -> CoreResult<()> {
+    db.with_conn(|conn| {
+        conn.execute(
+            "DELETE FROM skill WHERE name = 'context-index' AND EXISTS (SELECT 1 FROM skill WHERE name = 'ultracontext')",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE skill SET name = 'ultracontext' WHERE name = 'context-index'",
+            [],
+        )?;
+        Ok(())
+    })
+}
+
+/// Applies the required built-in skills to installed harnesses without touching user-managed
+/// skills or overwriting sidecar-less edits.
+pub fn apply_required_skill_defaults(
+    db: &AppDatabase,
+    env: &HostEnvironment,
+) -> CoreResult<()> {
+    ensure_builtins_present(db, env)?;
+    let records = load_skill_records(db)?;
+    let required: Vec<SkillRecord> = records
+        .into_iter()
+        .filter(|record| is_builtin_name(&record.name))
+        .collect();
+    apply_skill_records(db, env, &required, false)
 }
 
 pub fn skills_catalog(db: &AppDatabase, env: &HostEnvironment) -> CoreResult<SkillCatalogView> {
@@ -244,6 +276,7 @@ pub fn skills_catalog(db: &AppDatabase, env: &HostEnvironment) -> CoreResult<Ski
                 enabled: record.enabled.clone(),
                 source_harnesses,
                 managed_path: path_string(&skill_dir),
+                required: is_builtin_name(&record.name),
             }
         })
         .collect();
@@ -277,6 +310,14 @@ pub fn skill_set_enabled(
     let Some(record) = records.into_iter().find(|s| s.id == skill_id) else {
         return Err(CoreError::NotFound(format!("skill {skill_id}")));
     };
+    if is_builtin_name(&record.name) {
+        if !enabled {
+            return Err(CoreError::msg(
+                "Built-in UltraContext skills are required for Berth and cannot be disabled.",
+            ));
+        }
+        return skills_catalog(db, env);
+    }
     let original_enabled = record.enabled.clone();
     let mut updated = record;
     updated.enabled.insert(harness.raw().to_string(), enabled);
@@ -468,7 +509,7 @@ fn save_skill(db: &AppDatabase, record: &SkillRecord) -> CoreResult<()> {
 // MARK: - Builtins and apply
 
 fn is_builtin_name(name: &str) -> bool {
-    name == "switch" || name == "context-index"
+    name == "switch" || name == "ultracontext"
 }
 
 fn write_builtin_skill(root: &Path, name: &str, body: &str) -> CoreResult<()> {
@@ -495,12 +536,21 @@ struct SkillChange {
 }
 
 fn apply_skills(db: &AppDatabase, env: &HostEnvironment) -> CoreResult<()> {
-    let installed = HarnessEnvironment::installed(env);
     let records = load_skill_records(db)?;
+    apply_skill_records(db, env, &records, true)
+}
+
+fn apply_skill_records(
+    _db: &AppDatabase,
+    env: &HostEnvironment,
+    records: &[SkillRecord],
+    remove_disabled: bool,
+) -> CoreResult<()> {
+    let installed = HarnessEnvironment::installed(env);
     let root = skills_root(env);
     let mut changes: Vec<SkillChange> = Vec::new();
     let result = (|| -> CoreResult<()> {
-        for skill in &records {
+        for skill in records {
             let source = root.join(&skill.name);
             for app in &installed {
                 let destination = apply_skill_dir(*app, env).join(&skill.name);
@@ -508,8 +558,10 @@ fn apply_skills(db: &AppDatabase, env: &HostEnvironment) -> CoreResult<()> {
                     if let Some(change) = install_skill(&source, &destination, &skill.version)? {
                         changes.push(change);
                     }
-                } else if let Some(change) = remove_disabled_managed(&destination)? {
-                    changes.push(change);
+                } else if remove_disabled {
+                    if let Some(change) = remove_disabled_managed(&destination)? {
+                        changes.push(change);
+                    }
                 }
             }
         }

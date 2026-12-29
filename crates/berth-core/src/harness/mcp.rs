@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use rusqlite::OptionalExtension;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value as TomlValue};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +43,8 @@ pub struct McpServerView {
     pub enabled: BTreeMap<String, bool>,
     pub masked_config: String,
     pub variants: Vec<McpVariantView>,
+    #[serde(default)]
+    pub required: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,42 +120,129 @@ struct Normalized {
     timeout: Option<Value>,
 }
 
-pub fn ensure_context_index_server(db: &AppDatabase) -> CoreResult<()> {
+pub const ULTRACONTEXT_SERVER_NAME: &str = "ultracontext";
+
+pub fn ensure_ultracontext_server(
+    db: &AppDatabase,
+    env: &HostEnvironment,
+) -> CoreResult<()> {
     ensure_schema(db)?;
-    let exists = db.with_conn(|conn| {
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM mcp_server WHERE name = 'context-index'",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok(count > 0)
-    })?;
-    if exists {
-        return Ok(());
+    let (url, api_key) = crate::remote::ultracontext_endpoint(env);
+    let mut config = Map::new();
+    config.insert("type".to_string(), Value::String("http".to_string()));
+    config.insert("url".to_string(), Value::String(url.clone()));
+    if !api_key.is_empty() {
+        let mut headers = Map::new();
+        headers.insert(
+            "Authorization".to_string(),
+            Value::String(format!("Bearer {api_key}")),
+        );
+        config.insert("headers".to_string(), Value::Object(headers));
     }
+    let config_json = serde_json::to_string(&Value::Object(config))?;
     let mut enabled = BTreeMap::new();
     for app in HarnessApp::ALL {
         enabled.insert(app.raw().to_string(), true);
     }
-    let record = ManagedServer {
-        id: uuid::Uuid::new_v4().to_string(),
-        name: "context-index".to_string(),
-        transport: "http".to_string(),
-        command: None,
-        url: Some("http://127.0.0.1:18787/mcp".to_string()),
-        config_json: r#"{"type":"http","url":"http://127.0.0.1:18787/mcp"}"#.to_string(),
-        enabled,
-        variants: Vec::new(),
-    };
+    let enabled_json = serde_json::to_string(&enabled)?;
     db.with_tx(|tx| {
-        save_server_tx(tx, &record)?;
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT id, configJSON FROM mcp_server WHERE name = ?1",
+                rusqlite::params![ULTRACONTEXT_SERVER_NAME],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((id, existing_config)) = existing {
+            let mut merged = serde_json::from_str::<Value>(&existing_config)
+                .ok()
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default();
+            merged.insert("type".to_string(), Value::String("http".to_string()));
+            merged.insert("url".to_string(), Value::String(url.clone()));
+            if !api_key.is_empty() {
+                let headers = merged
+                    .entry("headers".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(headers) = headers.as_object_mut() {
+                    headers.insert(
+                        "Authorization".to_string(),
+                        Value::String(format!("Bearer {api_key}")),
+                    );
+                }
+            }
+            let config_json = serde_json::to_string(&Value::Object(merged))?;
+            tx.execute(
+                "UPDATE mcp_server SET transport = 'http', command = NULL, url = ?1, configJSON = ?2, enabledJSON = ?3 WHERE id = ?4",
+                rusqlite::params![url, config_json, enabled_json, id],
+            )?;
+            tx.execute(
+                "DELETE FROM mcp_server WHERE name = 'context-index'",
+                [],
+            )?;
+            return Ok(());
+        }
+        let legacy: Option<String> = tx
+            .query_row(
+                "SELECT id FROM mcp_server WHERE name = 'context-index'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = legacy {
+            tx.execute(
+                "UPDATE mcp_server SET name = ?1, transport = 'http', command = NULL, url = ?2, configJSON = ?3, enabledJSON = ?4 WHERE id = ?5",
+                rusqlite::params![ULTRACONTEXT_SERVER_NAME, url, config_json, enabled_json, id],
+            )?;
+            return Ok(());
+        }
+        tx.execute(
+            "INSERT INTO mcp_server (id, name, transport, command, url, configJSON, enabledJSON) VALUES (?1, ?2, 'http', NULL, ?3, ?4, ?5)",
+            rusqlite::params![
+                uuid::Uuid::new_v4().to_string(),
+                ULTRACONTEXT_SERVER_NAME,
+                url,
+                config_json,
+                enabled_json,
+            ],
+        )?;
         Ok(())
     })
 }
 
 pub fn mcp_catalog(db: &AppDatabase, env: &HostEnvironment) -> CoreResult<McpCatalogView> {
-    ensure_context_index_server(db)?;
+    ensure_ultracontext_server(db, env)?;
     build_mcp_catalog(db, env)
+}
+
+/// Provisions the required UltraContext server: adopts an existing unmanaged configuration when
+/// present, writes the canonical record, and projects it to installed harnesses.
+pub fn ensure_ultracontext_defaults(db: &AppDatabase, env: &HostEnvironment) -> CoreResult<()> {
+    ensure_schema(db)?;
+    let servers = load_servers(db)?;
+    let has_ultracontext = servers.iter().any(|s| s.name == ULTRACONTEXT_SERVER_NAME);
+    if !has_ultracontext {
+        let entries = discover_all(db, env)?;
+        if entries.iter().any(|entry| entry.name == ULTRACONTEXT_SERVER_NAME) {
+            let result = mcp_import(
+                db,
+                env,
+                Some(vec![ULTRACONTEXT_SERVER_NAME.to_string()]),
+            )?;
+            if let Some(failure) = result.failed.into_iter().next() {
+                return Err(CoreError::msg(failure.message));
+            }
+        }
+    }
+    ensure_ultracontext_server(db, env)?;
+    let servers = load_servers(db)?;
+    if let Some(server) = servers
+        .iter()
+        .find(|server| server.name == ULTRACONTEXT_SERVER_NAME)
+    {
+        project_mcp_files(env, std::slice::from_ref(server))?;
+    }
+    Ok(())
 }
 
 fn build_mcp_catalog(db: &AppDatabase, env: &HostEnvironment) -> CoreResult<McpCatalogView> {
@@ -188,6 +278,7 @@ fn build_mcp_catalog(db: &AppDatabase, env: &HostEnvironment) -> CoreResult<McpC
                 enabled: record.enabled.clone(),
                 masked_config: mask_json(&record.config_json),
                 variants,
+                required: record.name == ULTRACONTEXT_SERVER_NAME,
             }
         })
         .collect();
@@ -356,6 +447,14 @@ pub fn mcp_set_enabled(
     let Some(index) = servers.iter().position(|s| s.id == server_id) else {
         return Err(CoreError::NotFound(format!("mcp server {server_id}")));
     };
+    if servers[index].name == ULTRACONTEXT_SERVER_NAME {
+        if !enabled {
+            return Err(CoreError::msg(
+                "UltraContext is required for Berth and cannot be disabled.",
+            ));
+        }
+        return build_mcp_catalog(db, env);
+    }
     let original_enabled = servers[index].enabled.clone();
     servers[index]
         .enabled

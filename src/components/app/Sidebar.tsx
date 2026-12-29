@@ -45,19 +45,19 @@ function IndexStatusPopover({ collapsed }: { collapsed: boolean }) {
   const refresh = useRefreshIndex();
   const [busy, setBusy] = useState<string | null>(null);
 
-  const run = async (action: "start" | "stop" | "restart" | "reindex") => {
+  const run = async (action: "start" | "restart" | "reindex") => {
     setBusy(action);
     try {
       if (action === "reindex") {
         await api.reindexContextIndex();
-        toast.success("Sessions published to the local index");
+        toast.success("Publishing sessions to UltraContext");
       } else {
-        const fn = action === "start" ? api.startContextIndex : action === "stop" ? api.stopContextIndex : api.restartContextIndex;
+        const fn = action === "start" ? api.startContextIndex : api.restartContextIndex;
         const health = await fn();
         setIndexHealth(health);
       }
     } catch (error) {
-      toast.error("Local index action failed", { description: error instanceof Error ? error.message : String(error) });
+      toast.error("UltraContext action failed", { description: error instanceof Error ? error.message : String(error) });
     } finally {
       setBusy(null);
     }
@@ -66,14 +66,14 @@ function IndexStatusPopover({ collapsed }: { collapsed: boolean }) {
   const status = indexHealth?.status ?? "stopped";
   const label =
     status === "healthy"
-      ? "Local index ready"
+      ? "UltraContext ready"
       : status === "starting"
-        ? "Local index starting"
+        ? "UltraContext starting"
         : status === "failed"
-          ? "Local index unavailable"
-          : "Local index stopped";
+          ? "UltraContext unavailable"
+          : "UltraContext not running";
   const tone = status === "healthy" ? "success" : status === "failed" ? "error" : status === "starting" ? "info" : "neutral";
-  const detail = indexHealth?.detail || "The local Context Index has not been checked yet.";
+  const detail = indexHealth?.detail || "UltraContext has not been checked yet. It is required for Berth.";
 
   return (
     <Popover>
@@ -92,19 +92,19 @@ function IndexStatusPopover({ collapsed }: { collapsed: boolean }) {
       </PopoverTrigger>
       <PopoverContent side="right" align="end" className="w-80 p-3">
         <div className="mb-2 flex items-center justify-between gap-2">
-          <div className="text-[12.5px] font-semibold">Local index</div>
+          <div className="flex items-center gap-1.5 text-[12.5px] font-semibold">
+            UltraContext
+            <BadgePill tone="info">Required</BadgePill>
+          </div>
           <BadgePill tone={tone}>{status}</BadgePill>
         </div>
         <p className="text-[12px] leading-relaxed text-muted-foreground">{detail}</p>
         {indexHealth?.apiHost && (
           <div className="mt-2 font-mono text-[11px] text-muted-foreground selectable">{indexHealth.apiHost}</div>
         )}
-        <div className="mt-3 grid grid-cols-2 gap-1.5">
+        <div className="mt-3 grid grid-cols-3 gap-1.5">
           <Button size="sm" variant="outline" disabled={busy !== null || isRefreshing} onClick={() => void run("start")}>
-            Start
-          </Button>
-          <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void run("stop")}>
-            Stop
+            Retry
           </Button>
           <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void run("restart")}>
             Restart

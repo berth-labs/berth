@@ -3,7 +3,8 @@
 ## Requirements
 
 macOS 26 or later, Node.js 22 or later, Rust 1.85+ (stable), Xcode Command Line Tools. Tauri v2 downloads the
-WebKit bindings through Cargo.
+WebKit bindings through Cargo. Running the desktop app normally also needs Docker or Kiri for UltraContext;
+the first launch downloads a pinned UltraContext stack and CLI into `~/.berth`.
 
 ## Commands
 
@@ -34,15 +35,16 @@ TAURI_TARGET=universal-apple-darwin scripts/make-app-bundle.sh
 
 Setting `BERTH_HOME` makes the app use that directory as its home, including the app database at
 `Library/Application Support/Berth/berth.sqlite` and `~/.berth` inside it, and removes
-real host data-location variables. The Context Index runtime is skipped in this mode, so demo and smoke
-runs need no Docker.
+real host data-location variables. The UltraContext runtime is skipped in this mode, so demo and smoke
+runs need no Docker or network.
 
 ## Testing notes
 
 - `cargo test -p berth-core` covers agent adapters with temp fixtures (including compressed Codex
   rollouts and Antigravity protobuf storage), migration planning/execution/verification/backup/restore,
-  harness discovery/codecs/migration, context redaction/copy and Context Index runtime/ingest with fake
-  process/HTTP ports.
+  harness discovery/codecs/migration/defaults, context redaction/copy and UltraContext runtime/ingest with
+  fake process/HTTP ports (including network archive extraction, CLI install, key provisioning and
+  incremental context updates).
 - `npm test` covers renderer formatters and the Sessions turn builder/workspace. Add tests for new pure
   helpers under `src/**/__tests__`.
 - Tauri commands are thin wrappers over `berth-core` plus `AppState`; keep business logic in the core.

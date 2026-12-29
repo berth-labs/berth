@@ -376,8 +376,11 @@ function ManagedMcpRow({
         className="flex min-w-0 flex-col items-start pr-3 text-left outline-none focus-visible:underline focus-visible:decoration-primary/60 focus-visible:underline-offset-2"
         title={`${server.name} — ${caption}`}
       >
-        <span className="max-w-full min-w-0 truncate text-[13px] font-medium leading-[1.25] text-foreground">
-          {server.name}
+        <span className="flex max-w-full min-w-0 items-center gap-1.5 overflow-hidden">
+          <span className="min-w-0 truncate text-[13px] font-medium leading-[1.25] text-foreground">
+            {server.name}
+          </span>
+          {server.required ? <BadgePill tone="info">Required</BadgePill> : null}
         </span>
         <span className="flex max-w-full min-w-0 items-center gap-1 font-mono text-[11px] leading-[1.3] text-muted-foreground">
           <span className="shrink-0">{server.transport}</span>
@@ -395,6 +398,7 @@ function ManagedMcpRow({
           checked={server.enabled[harness] === true}
           installed={installedHarnesses.includes(harness)}
           saving={saving}
+          locked={server.required}
           onCheckedChange={(next) => onToggle(server, harness, next)}
         />
       ))}
