@@ -1,0 +1,24 @@
+[package]
+name = "berth-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+sha2 = "0.10"
+hex = "0.4"
+rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+walkdir = "2"
+zstd = "0.13"
+regex = "1"
+toml_edit = "0.23"
+jsonc-parser = { version = "0.26", features = ["serde"] }
+ureq = { version = "3", features = ["json"] }
+
+[dev-dependencies]
+tempfile = "3"

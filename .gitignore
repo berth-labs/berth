@@ -1,0 +1,6 @@
+build/
+.DS_Store
+dist/
+node_modules/
+target/
+src-tauri/gen/
