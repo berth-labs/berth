@@ -56,6 +56,7 @@ export function HarnessMatrixCell({
   checked,
   installed,
   saving,
+  locked = false,
   onCheckedChange,
 }: {
   itemName: string;
@@ -63,11 +64,18 @@ export function HarnessMatrixCell({
   checked: boolean;
   installed: boolean;
   saving: boolean;
+  locked?: boolean;
   onCheckedChange: (checked: boolean) => void;
 }) {
-  const disabled = !installed || saving;
+  const disabled = !installed || saving || locked;
   const label = `Enable ${itemName} for ${HARNESS_LABEL[harness]}`;
-  const help = !installed ? "Not detected on this Mac" : saving ? "Saving…" : label;
+  const help = locked
+    ? "Required by Berth"
+    : !installed
+      ? "Not detected on this Mac"
+      : saving
+        ? "Saving…"
+        : label;
   return (
     <div className="flex items-center justify-center" onClick={(event) => event.stopPropagation()}>
       <Tooltip>
@@ -78,8 +86,8 @@ export function HarnessMatrixCell({
               checked={checked}
               disabled={disabled}
               onCheckedChange={(next) => onCheckedChange(next)}
-              aria-label={label}
-              className={cn(!installed && "opacity-40", saving && "opacity-60")}
+              aria-label={locked ? `${itemName} is required for ${HARNESS_LABEL[harness]}` : label}
+              className={cn(!installed && "opacity-40", saving && "opacity-60", locked && "opacity-70")}
             />
           </span>
         </TooltipTrigger>

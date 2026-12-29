@@ -2,10 +2,10 @@ cask "berth" do
   version "0.1.0"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
 
-  url "https://github.com/ridvanaltun/Berth/releases/download/v#{version}/Berth-#{version}.zip"
+  url "https://github.com/berth-labs/berth/releases/download/v#{version}/Berth-#{version}.zip"
   name "Berth"
-  desc "Browse, search and migrate AI coding sessions"
-  homepage "https://github.com/ridvanaltun/Berth"
+  desc "Browse, migrate and share AI coding sessions across harnesses"
+  homepage "https://github.com/berth-labs/berth"
 
   depends_on macos: ">= :tahoe"
 

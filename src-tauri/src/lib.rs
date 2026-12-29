@@ -29,7 +29,6 @@ pub fn run() {
             commands::refresh_index,
             commands::get_index_health,
             commands::start_context_index,
-            commands::stop_context_index,
             commands::restart_context_index,
             commands::reindex_context_index,
             commands::projects_list,

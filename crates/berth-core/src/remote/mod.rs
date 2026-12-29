@@ -1,5 +1,34 @@
-//! Local Context Index runtime and session ingest. Secrets stay in files and are never logged
+//! UltraContext runtime and session ingest. Secrets stay in files and are never logged
 //! or returned in health details.
+
+pub const ULTRACONTEXT_STACK_COMMIT: &str = "fb93eb8d966f0b4119698b37ea524ff9144c4caf";
+pub const ULTRACONTEXT_CLI_VERSION: &str = "1.6.0";
+pub const ULTRACONTEXT_STACK_URL: &str =
+    "https://github.com/ultracontext/ultracontext/archive/fb93eb8d966f0b4119698b37ea524ff9144c4caf.tar.gz";
+const ULTRACONTEXT_DOCKERFILE: &str = r#"FROM node:22-bookworm-slim
+
+RUN corepack enable && corepack prepare pnpm@10.28.1 --activate
+
+WORKDIR /app
+COPY pnpm-lock.yaml pnpm-workspace.yaml package.json ./
+COPY apps ./apps
+COPY packages ./packages
+
+RUN pnpm install --frozen-lockfile
+
+WORKDIR /app/apps/api
+ENV PORT=8787
+EXPOSE 8787
+
+CMD ["pnpm", "exec", "tsx", "src/server.ts"]
+"#;
+const ULTRACONTEXT_DOCKERIGNORE: &str = ".git
+apps/docs
+apps/python-sdk
+**/*.md
+**/node_modules
+**/.DS_Store
+";
 
 use crate::agents::{AgentAdapter, AgentRegistry, CoreError, CoreResult};
 use crate::environment::HostEnvironment;
@@ -84,7 +113,28 @@ impl IndexPaths {
         self.logs().join("runtime.log")
     }
 
-    /// The Context Index runtime is skipped for isolated homes.
+    pub fn source_directory(&self) -> PathBuf {
+        self.index_root().join("src")
+    }
+
+    pub fn schema_file(&self) -> PathBuf {
+        self.index_root().join("schema/init.sql")
+    }
+
+    pub fn cli_directory(&self) -> PathBuf {
+        self.home.join("ultracontext")
+    }
+
+    pub fn cli_sync_entry(&self) -> PathBuf {
+        self.cli_directory()
+            .join("node_modules/ultracontext/dist/cli/sdk-sync.mjs")
+    }
+
+    pub fn api_key_pending_marker(&self) -> PathBuf {
+        self.home.join(".ultracontext-key-pending")
+    }
+
+    /// The UltraContext runtime is skipped for isolated homes.
     pub fn requires_runtime(&self) -> bool {
         std::env::var_os("BERTH_HOME").is_none()
     }
@@ -116,10 +166,10 @@ impl IndexSecrets {
         let daemon_path = values
             .iter()
             .rev()
-            .find(|(key, _)| key == "CONTEXT_INDEX_DAEMON")
+            .find(|(key, _)| key == "ULTRACONTEXT_DAEMON" || key == "CONTEXT_INDEX_DAEMON")
             .map(|(_, value)| value.clone());
         if !valid_base_url(&base) {
-            return Err(CoreError::msg("Context Index URL is invalid."));
+            return Err(CoreError::msg("UltraContext URL is invalid."));
         }
         Ok(Self {
             base_url: base,
@@ -159,6 +209,15 @@ fn join_url(base: &str, path: &str) -> String {
         base.trim_end_matches('/'),
         path.trim_start_matches('/')
     )
+}
+
+/// Returns the canonical UltraContext MCP URL and API key for harness projection.
+pub fn ultracontext_endpoint(environment: &HostEnvironment) -> (String, String) {
+    let paths = IndexPaths::standard(environment);
+    match IndexSecrets::load(&paths) {
+        Ok(secrets) => (join_url(&secrets.base_url, "mcp"), secrets.api_key),
+        Err(_) => ("http://127.0.0.1:18787/mcp".to_string(), String::new()),
+    }
 }
 
 // MARK: - Health types
@@ -211,7 +270,7 @@ impl IndexHealth {
 
 impl Default for IndexHealth {
     fn default() -> Self {
-        Self::new(IndexStatus::Stopped, "idle", "Context Index is stopped.")
+        Self::new(IndexStatus::Stopped, "idle", "UltraContext is not running.")
     }
 }
 
@@ -504,10 +563,11 @@ impl LiveIndexHTTPClient {
 
 impl IndexHTTPClient for LiveIndexHTTPClient {
     fn get(&self, url: &str, api_key: &str) -> CoreResult<(u16, Vec<u8>)> {
-        let authorization = format!("Bearer {api_key}");
-        let response = ureq::get(url)
-            .header("Authorization", authorization.as_str())
-            .header("Accept", "application/json")
+        let mut request = ureq::get(url).header("Accept", "*/*");
+        if !api_key.is_empty() {
+            request = request.header("Authorization", format!("Bearer {api_key}").as_str());
+        }
+        let response = request
             .config()
             .http_status_as_error(false)
             .build()
@@ -751,7 +811,7 @@ impl IndexRuntime {
             self.last_health = IndexHealth::new(
                 IndexStatus::Healthy,
                 "isolated",
-                "Isolated home skips the Context Index runtime.",
+                "Isolated home skips UltraContext.",
             );
             return Ok(self.last_health.clone());
         }
@@ -768,15 +828,20 @@ impl IndexRuntime {
         self.last_health = IndexHealth::new(
             IndexStatus::Starting,
             "install",
-            "Preparing the Context Index.",
+            "Preparing UltraContext.",
         );
         self.install_if_needed()?;
+        self.ensure_cli()?;
         self.ensure_engine()?;
         self.compose_up()?;
         self.wait_for_api()?;
+        if self.paths.api_key_pending_marker().exists() {
+            self.provision_api_key()?;
+        }
+        self.verify_mcp()?;
         self.start_daemon()?;
         self.last_health =
-            IndexHealth::new(IndexStatus::Healthy, "ready", "Context Index is healthy.");
+            IndexHealth::new(IndexStatus::Healthy, "ready", "UltraContext is healthy.");
         self.last_health.log_excerpt = self.recent_logs();
         Ok(())
     }
@@ -789,11 +854,25 @@ impl IndexRuntime {
         if let Some(mut child) = self.daemon.take() {
             child.terminate();
         }
+        if let Some(pid) = self.external_daemon_pid() {
+            let _ = self.processes.run(
+                Path::new("/bin/kill"),
+                &["-TERM".to_string(), pid.to_string()],
+                None,
+                None,
+            );
+            for _ in 0..20 {
+                if !pid_is_alive(pid) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
         if !self.paths.compose_file().exists() {
             self.last_health = IndexHealth::new(
                 IndexStatus::Stopped,
                 "stop",
-                "Context Index is not installed.",
+                "UltraContext is not installed.",
             );
             return Ok(self.last_health.clone());
         }
@@ -803,7 +882,8 @@ impl IndexRuntime {
             self.last_health = IndexHealth::new(IndexStatus::Failed, "stop", detail);
             return Err(error);
         }
-        self.last_health = IndexHealth::new(IndexStatus::Stopped, "stop", "Context Index stopped.");
+        self.last_health =
+            IndexHealth::new(IndexStatus::Stopped, "stop", "UltraContext stopped.");
         Ok(self.last_health.clone())
     }
 
@@ -834,12 +914,13 @@ impl IndexRuntime {
         lines[start..].join("\n")
     }
 
-    fn install_if_needed(&self) -> CoreResult<()> {
+    fn install_if_needed(&mut self) -> CoreResult<()> {
         fs::create_dir_all(&self.paths.home)?;
         fs::create_dir_all(self.paths.logs())?;
         fs::create_dir_all(self.paths.skills())?;
         if self.paths.compose_file().exists() {
             self.rewrite_compose_volumes()?;
+            self.ensure_env_files()?;
             return Ok(());
         }
         let candidates = [
@@ -849,39 +930,124 @@ impl IndexRuntime {
         let source = candidates
             .into_iter()
             .find(|candidate| candidate.join("docker-compose.yml").exists());
-        let Some(source) = source else {
-            return Err(CoreError::msg(format!(
-                "Context Index is not installed at {}.",
+        if let Some(source) = source {
+            fs::create_dir_all(self.paths.index_root())?;
+            for name in [
+                "docker-compose.yml",
+                "Dockerfile.api",
+                ".dockerignore",
+                "schema",
+                "src",
+                "config",
+                "db",
+            ] {
+                let from = source.join(name);
+                let to = self.paths.index_root().join(name);
+                if from.exists() && !to.exists() {
+                    copy_entry_recursive(&from, &to)?;
+                }
+            }
+            let old_client = self.environment.home_directory.join(".ultracontext/env");
+            if old_client.exists() && !self.paths.client_env().exists() {
+                if let Some(parent) = self.paths.client_env().parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(&old_client, self.paths.client_env())?;
+            }
+            self.rewrite_compose_volumes()?;
+            self.ensure_env_files()?;
+            self.append_log(&format!(
+                "Migrated UltraContext files into {}.",
                 self.paths.home.to_string_lossy()
-            )));
-        };
-        fs::create_dir_all(self.paths.index_root())?;
-        for name in [
-            "docker-compose.yml",
-            "Dockerfile.api",
-            "schema",
-            "src",
-            "config",
-            "db",
-        ] {
-            let from = source.join(name);
-            let to = self.paths.index_root().join(name);
-            if from.exists() && !to.exists() {
-                copy_entry_recursive(&from, &to)?;
-            }
+            ))?;
+            return Ok(());
         }
-        let old_client = self.environment.home_directory.join(".ultracontext/env");
-        if old_client.exists() && !self.paths.client_env().exists() {
-            if let Some(parent) = self.paths.client_env().parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(&old_client, self.paths.client_env())?;
-        }
-        self.rewrite_compose_volumes()?;
+        self.download_stack()?;
+        self.write_compose_template()?;
+        self.write_schema_from_source()?;
+        self.ensure_env_files()?;
         self.append_log(&format!(
-            "Migrated Context Index files into {}.",
+            "Installed UltraContext runtime into {}.",
             self.paths.home.to_string_lossy()
         ))?;
+        Ok(())
+    }
+
+    fn download_stack(&mut self) -> CoreResult<()> {
+        self.last_health = IndexHealth::new(
+            IndexStatus::Starting,
+            "install",
+            "Downloading UltraContext.",
+        );
+        let (code, bytes) = self.http.get(ULTRACONTEXT_STACK_URL, "")?;
+        if !(200..300).contains(&code) || bytes.is_empty() {
+            return Err(CoreError::msg("Could not download UltraContext."));
+        }
+        let index_root = self.paths.index_root();
+        fs::create_dir_all(&index_root)?;
+        let staging = index_root.join(format!(
+            ".ultracontext-staging-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&staging)?;
+        let unpack_result = (|| -> Result<(), String> {
+            let decoder = flate2::read::GzDecoder::new(bytes.as_slice());
+            let mut archive = tar::Archive::new(decoder);
+            archive
+                .unpack(&staging)
+                .map_err(|error| error.to_string())?;
+            let mut directories = Vec::new();
+            for entry in fs::read_dir(&staging).map_err(|error| error.to_string())? {
+                let entry = entry.map_err(|error| error.to_string())?;
+                if entry.path().is_dir() {
+                    directories.push(entry.path());
+                }
+            }
+            if directories.len() != 1 {
+                return Err("unexpected archive layout".to_string());
+            }
+            let source = self.paths.source_directory();
+            if source.exists() {
+                fs::remove_dir_all(&source).map_err(|error| error.to_string())?;
+            }
+            fs::rename(&directories[0], &source).map_err(|error| error.to_string())?;
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&staging);
+        unpack_result.map_err(|_| CoreError::msg("UltraContext download could not be extracted."))?;
+        let source = self.paths.source_directory();
+        fs::write(source.join("Dockerfile.api"), ULTRACONTEXT_DOCKERFILE)?;
+        fs::write(source.join(".dockerignore"), ULTRACONTEXT_DOCKERIGNORE)?;
+        Ok(())
+    }
+
+    fn write_schema_from_source(&self) -> CoreResult<()> {
+        let source_schema = self.paths.source_directory().join("apps/postgres/init.sql");
+        if !source_schema.is_file() {
+            return Err(CoreError::msg("UltraContext schema is missing from the download."));
+        }
+        if let Some(parent) = self.paths.schema_file().parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&source_schema, self.paths.schema_file())?;
+        Ok(())
+    }
+
+    fn write_compose_template(&self) -> CoreResult<()> {
+        let database = self
+            .paths
+            .database_directory()
+            .to_string_lossy()
+            .to_string();
+        let schema = self.paths.schema_file().to_string_lossy().to_string();
+        let text = ULTRACONTEXT_COMPOSE_TEMPLATE
+            .replace("__DB__", &database)
+            .replace("__SCHEMA__", &schema);
+        atomic_write(&self.paths.compose_file(), text.as_bytes())?;
+        let link = self.paths.index_root().join(".env");
+        if !link.exists() && self.paths.config_env().exists() {
+            make_symlink(&self.paths.config_env(), &link)?;
+        }
         Ok(())
     }
 
@@ -901,13 +1067,225 @@ impl IndexRuntime {
             .to_string_lossy()
             .to_string();
         let mut rewritten = text.replace("${HOME}/.agents/ultracontext/db", &database);
-        rewritten = rewritten.replace("${HOME}/.agents/ultracontext/schema/init.sql", &schema);
+        rewritten = rewritten.replace("${HOME}/.ultracontext/db", &database);
+        rewritten = rewritten.replace(
+            "${HOME}/.agents/ultracontext/schema/init.sql",
+            &schema,
+        );
+        rewritten = rewritten.replace("${HOME}/.ultracontext/schema/init.sql", &schema);
         atomic_write(&self.paths.compose_file(), rewritten.as_bytes())?;
         let link = self.paths.index_root().join(".env");
         if !link.exists() && self.paths.config_env().exists() {
             make_symlink(&self.paths.config_env(), &link)?;
         }
         Ok(())
+    }
+
+    fn ensure_env_files(&self) -> CoreResult<()> {
+        let config_path = self.paths.config_env();
+        let client_path = self.paths.client_env();
+        let config_exists = config_path.exists();
+        let client_exists = client_path.exists();
+        if config_exists && client_exists {
+            return Ok(());
+        }
+        if let Some(parent) = config_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Some(parent) = client_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut config = if config_exists {
+            env_map(&config_path)
+        } else {
+            BTreeMap::new()
+        };
+        let client = if client_exists {
+            env_map(&client_path)
+        } else {
+            BTreeMap::new()
+        };
+        let fresh = !config_exists && !client_exists;
+        let base_url = client
+            .get("ULTRACONTEXT_BASE_URL")
+            .or_else(|| config.get("ULTRACONTEXT_BASE_URL"))
+            .cloned()
+            .unwrap_or_else(|| "http://127.0.0.1:18787".to_string());
+        let existing_key = client
+            .get("ULTRACONTEXT_API_KEY")
+            .filter(|value| !value.is_empty())
+            .or_else(|| config.get("ULTRACONTEXT_API_KEY").filter(|value| !value.is_empty()))
+            .cloned();
+        let existing_admin = config
+            .get("ULTRACONTEXT_ADMIN_KEY")
+            .filter(|value| !value.is_empty())
+            .cloned();
+        if !config_exists {
+            if fresh || (config.is_empty() && existing_key.is_none()) {
+                let password = random_hex(32);
+                let admin = existing_admin.unwrap_or_else(|| random_hex(64));
+                config.insert("POSTGRES_IMAGE".into(), "postgres:17-alpine".into());
+                config.insert("POSTGRES_USER".into(), "ultracontext".into());
+                config.insert("POSTGRES_PASSWORD".into(), password.clone());
+                config.insert("POSTGRES_DB".into(), "ultracontext".into());
+                config.insert("POSTGRES_PORT".into(), "5433".into());
+                config.insert("API_PORT".into(), "18787".into());
+                config.insert("DATABASE_PROVIDER".into(), "postgres".into());
+                config.insert(
+                    "DATABASE_URL".into(),
+                    format!("postgresql://ultracontext:{password}@postgres:5432/ultracontext"),
+                );
+                config.insert("ULTRACONTEXT_ADMIN_KEY".into(), admin);
+                config.insert(
+                    "HOST_DATABASE_URL".into(),
+                    format!("postgresql://ultracontext:{password}@127.0.0.1:5433/ultracontext"),
+                );
+                config.insert(
+                    "ULTRACONTEXT_API_KEY".into(),
+                    existing_key.clone().unwrap_or_default(),
+                );
+                config.insert("ULTRACONTEXT_BASE_URL".into(), base_url.clone());
+                write_env_map(&config_path, &config)?;
+            } else {
+                write_env_map(&config_path, &config)?;
+            }
+        }
+        if !client_exists {
+            let mut derived = BTreeMap::new();
+            derived.insert("ULTRACONTEXT_BASE_URL".into(), base_url);
+            let key = client
+                .get("ULTRACONTEXT_API_KEY")
+                .cloned()
+                .or_else(|| config.get("ULTRACONTEXT_API_KEY").cloned())
+                .unwrap_or_default();
+            derived.insert("ULTRACONTEXT_API_KEY".into(), key);
+            derived.insert("DAEMON_BOOTSTRAP_MODE".into(), "all".into());
+            derived.insert("CLAUDE_INCLUDE_SUBAGENTS".into(), "true".into());
+            write_env_map(&client_path, &derived)?;
+        }
+        if fresh {
+            atomic_write(&self.paths.api_key_pending_marker(), b"pending")?;
+        }
+        let link = self.paths.index_root().join(".env");
+        if !link.exists() && config_path.exists() {
+            make_symlink(&config_path, &link)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_cli(&mut self) -> CoreResult<()> {
+        if self.paths.cli_sync_entry().exists() {
+            return Ok(());
+        }
+        if let Ok(secrets) = IndexSecrets::load(&self.paths) {
+            if secrets.daemon_path.as_deref().is_some_and(|path| !path.trim().is_empty()) {
+                return Ok(());
+            }
+        }
+        self.last_health = IndexHealth::new(
+            IndexStatus::Starting,
+            "cli",
+            "Installing the UltraContext CLI.",
+        );
+        fs::create_dir_all(self.paths.cli_directory())?;
+        let Some(node) = find_node_executable(&self.environment) else {
+            return Err(CoreError::msg(
+                "Node.js 22 is required to run UltraContext.",
+            ));
+        };
+        let Some(npm) = find_npm_executable(&self.environment, Some(&node)) else {
+            return Err(CoreError::msg(
+                "npm is required to install the UltraContext CLI.",
+            ));
+        };
+        let arguments = vec![
+            "install".to_string(),
+            "--prefix".to_string(),
+            self.paths.cli_directory().to_string_lossy().to_string(),
+            "--ignore-scripts".to_string(),
+            "--no-audit".to_string(),
+            "--no-fund".to_string(),
+            format!("ultracontext@{ULTRACONTEXT_CLI_VERSION}"),
+        ];
+        let result = self.processes.run(
+            &npm,
+            &arguments,
+            Some(&self.base_environment()),
+            Some(&self.paths.cli_directory()),
+        )?;
+        if result.exit_code != 0
+            || result.timed_out
+            || !self.paths.cli_sync_entry().exists()
+        {
+            return Err(CoreError::msg("UltraContext CLI could not be installed."));
+        }
+        self.append_log(&format!(
+            "Installed UltraContext CLI {}.",
+            ULTRACONTEXT_CLI_VERSION
+        ))?;
+        Ok(())
+    }
+
+    fn provision_api_key(&mut self) -> CoreResult<()> {
+        self.last_health = IndexHealth::new(
+            IndexStatus::Starting,
+            "key",
+            "Provisioning the UltraContext API key.",
+        );
+        let mut config = env_map(&self.paths.config_env());
+        let mut client = env_map(&self.paths.client_env());
+        let base_url = client
+            .get("ULTRACONTEXT_BASE_URL")
+            .or_else(|| config.get("ULTRACONTEXT_BASE_URL"))
+            .cloned()
+            .unwrap_or_else(|| "http://127.0.0.1:18787".to_string());
+        let admin = config
+            .get("ULTRACONTEXT_ADMIN_KEY")
+            .cloned()
+            .unwrap_or_default();
+        if admin.is_empty() {
+            return Err(CoreError::msg("UltraContext admin key is missing."));
+        }
+        let body = serde_json::to_vec(&serde_json::json!({"name": "berth"}))?;
+        let url = join_url(&base_url, "v1/keys");
+        let (code, response) = self.http.post(&url, &admin, &body)?;
+        if !(200..300).contains(&code) {
+            return Err(CoreError::msg("UltraContext API key could not be created."));
+        }
+        let key = serde_json::from_slice::<serde_json::Value>(&response)
+            .ok()
+            .and_then(|value| value.get("key").and_then(|key| key.as_str()).map(str::to_string))
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| CoreError::msg("UltraContext API key could not be created."))?;
+        config.insert("ULTRACONTEXT_API_KEY".into(), key.clone());
+        write_env_map(&self.paths.config_env(), &config)?;
+        client.insert("ULTRACONTEXT_API_KEY".into(), key);
+        write_env_map(&self.paths.client_env(), &client)?;
+        let marker = self.paths.api_key_pending_marker();
+        if marker.exists() {
+            let _ = fs::remove_file(marker);
+        }
+        self.append_log("Provisioned the UltraContext API key.")?;
+        Ok(())
+    }
+
+    fn verify_mcp(&mut self) -> CoreResult<()> {
+        self.last_health = IndexHealth::new(
+            IndexStatus::Starting,
+            "mcp",
+            "Checking the UltraContext MCP endpoint.",
+        );
+        let secrets = IndexSecrets::load(&self.paths)?;
+        let url = join_url(&secrets.base_url, "mcp");
+        match self.http.get(&url, &secrets.api_key) {
+            Ok((code, _)) if code > 0 => Ok(()),
+            Ok(_) => Err(CoreError::msg(
+                "UltraContext MCP endpoint did not respond.",
+            )),
+            Err(error) => Err(CoreError::msg(format!(
+                "UltraContext MCP endpoint is unreachable: {error}"
+            ))),
+        }
     }
 
     fn append_log(&self, line: &str) -> CoreResult<()> {
@@ -926,7 +1304,8 @@ impl IndexRuntime {
             "engine",
             "Checking the container engine.",
         );
-        if let Some(docker) = find_executable("docker", &self.environment, &[]) {
+        let kiri_directories = [self.environment.home_directory.join(".kiri/bin")];
+        if let Some(docker) = find_executable("docker", &self.environment, &kiri_directories) {
             let arguments = vec!["info".to_string()];
             let environment = self.docker_environment();
             let info = self
@@ -936,7 +1315,6 @@ impl IndexRuntime {
                 return Ok(());
             }
         }
-        let kiri_directories = [self.environment.home_directory.join(".kiri/bin")];
         if let Some(kiri) = find_executable("kiri", &self.environment, &kiri_directories) {
             let arguments = vec!["engine".to_string(), "start".to_string()];
             let environment = self.docker_environment();
@@ -955,12 +1333,12 @@ impl IndexRuntime {
         self.last_health = IndexHealth::new(
             IndexStatus::Starting,
             "compose",
-            "Starting Postgres and the Context Index API.",
+            "Starting Postgres and the UltraContext API.",
         );
         let arguments = vec!["up".to_string(), "-d".to_string()];
         let result = self.compose(&arguments)?;
         if result.exit_code != 0 {
-            return Err(CoreError::msg("Context Index containers failed to start."));
+            return Err(CoreError::msg("UltraContext containers failed to start."));
         }
         Ok(())
     }
@@ -969,7 +1347,7 @@ impl IndexRuntime {
         self.last_health = IndexHealth::new(
             IndexStatus::Starting,
             "health",
-            "Waiting for the Context Index API.",
+            "Waiting for the UltraContext API.",
         );
         let secrets = IndexSecrets::load(&self.paths)?;
         let health_url = join_url(&secrets.base_url, "health");
@@ -990,16 +1368,21 @@ impl IndexRuntime {
                 std::thread::sleep(interval);
             }
         }
-        Err(CoreError::msg("Context Index API did not become healthy."))
+        Err(CoreError::msg("UltraContext API did not become healthy."))
     }
 
     fn start_daemon(&mut self) -> CoreResult<()> {
+        self.last_health = IndexHealth::new(
+            IndexStatus::Starting,
+            "daemon",
+            "Starting the UltraContext daemon.",
+        );
         let already_running = self
             .daemon
             .as_mut()
             .map(|child| child.is_running())
             .unwrap_or(false);
-        if already_running {
+        if already_running || self.external_daemon_pid().is_some() {
             return Ok(());
         }
         self.daemon = None;
@@ -1011,21 +1394,25 @@ impl IndexRuntime {
                 .map(PathBuf::from),
             Err(_) => None,
         };
-        let executable =
-            configured.or_else(|| find_executable("context-index", &self.environment, &[]));
-        let Some(executable) = executable else {
-            return Ok(());
-        };
-        let arguments = vec!["daemon".to_string()];
-        let mut environment: BTreeMap<String, String> = std::env::vars().collect();
-        for (key, value) in &self.environment.variables {
-            environment.insert(key.clone(), value.clone());
-        }
-        if let Ok(values) = IndexSecrets::parse_env(&self.paths.client_env()) {
-            for (key, value) in values {
-                environment.insert(key, value);
+        let (executable, arguments) = if let Some(executable) = configured {
+            (executable, vec!["daemon".to_string()])
+        } else {
+            let Some(node) = find_node_executable(&self.environment) else {
+                return Err(CoreError::msg(
+                    "Node.js 22 is required to run UltraContext.",
+                ));
+            };
+            let entry = self.paths.cli_sync_entry();
+            if !entry.exists() {
+                return Err(CoreError::msg("UltraContext CLI is not installed."));
             }
-        }
+            (
+                node,
+                vec![entry.to_string_lossy().to_string(), "--daemon".to_string()],
+            )
+        };
+        let _ = fs::create_dir_all(self.environment.home_directory.join(".ultracontext"));
+        let environment = self.daemon_environment();
         let child = self.processes.spawn_daemon(
             &executable,
             &arguments,
@@ -1036,9 +1423,58 @@ impl IndexRuntime {
         Ok(())
     }
 
+    fn external_daemon_pid(&self) -> Option<u32> {
+        let lock_path = self
+            .environment
+            .home_directory
+            .join(".ultracontext/daemon.lock");
+        let text = fs::read_to_string(lock_path).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let pid = value
+            .get("pid")
+            .and_then(|pid| pid.as_u64())
+            .and_then(|pid| u32::try_from(pid).ok())?;
+        if pid > 1 && pid_is_alive(pid) {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+
+    fn daemon_environment(&self) -> BTreeMap<String, String> {
+        let mut environment = self.base_environment();
+        if let Ok(values) = IndexSecrets::parse_env(&self.paths.client_env()) {
+            for (key, value) in values {
+                environment.insert(key, value);
+            }
+        }
+        if let Ok(secrets) = IndexSecrets::load(&self.paths) {
+            environment.insert("ULTRACONTEXT_BASE_URL".to_string(), secrets.base_url);
+            if !secrets.api_key.is_empty() {
+                environment.insert("ULTRACONTEXT_API_KEY".to_string(), secrets.api_key);
+            }
+        }
+        environment
+            .entry("DAEMON_BOOTSTRAP_MODE".to_string())
+            .or_insert_with(|| "all".to_string());
+        environment
+            .entry("CLAUDE_INCLUDE_SUBAGENTS".to_string())
+            .or_insert_with(|| "true".to_string());
+        environment
+    }
+
+    fn base_environment(&self) -> BTreeMap<String, String> {
+        let mut environment: BTreeMap<String, String> = std::env::vars().collect();
+        for (key, value) in &self.environment.variables {
+            environment.insert(key.clone(), value.clone());
+        }
+        environment
+    }
+
     fn compose(&self, arguments: &[String]) -> CoreResult<ProcessResult> {
-        let compose = find_executable("docker-compose", &self.environment, &[])
-            .or_else(|| find_executable("docker", &self.environment, &[]));
+        let kiri_directories = [self.environment.home_directory.join(".kiri/bin")];
+        let compose = find_executable("docker-compose", &self.environment, &kiri_directories)
+            .or_else(|| find_executable("docker", &self.environment, &kiri_directories));
         let Some(compose) = compose else {
             return Err(CoreError::msg("docker-compose is not available."));
         };
@@ -1062,10 +1498,7 @@ impl IndexRuntime {
     }
 
     fn docker_environment(&self) -> BTreeMap<String, String> {
-        let mut environment: BTreeMap<String, String> = std::env::vars().collect();
-        for (key, value) in &self.environment.variables {
-            environment.insert(key.clone(), value.clone());
-        }
+        let mut environment = self.base_environment();
         let socket = self
             .environment
             .home_directory
@@ -1080,9 +1513,132 @@ impl IndexRuntime {
     }
 }
 
+const ULTRACONTEXT_COMPOSE_TEMPLATE: &str = r#"name: ultracontext
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:17-alpine}
+    restart: unless-stopped
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ultracontext}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-ultracontext}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ultracontext} -d ${POSTGRES_DB:-ultracontext}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - __DB__:/var/lib/postgresql/data
+      - __SCHEMA__:/docker-entrypoint-initdb.d/01-init.sql:ro
+
+  api:
+    build:
+      context: ./src
+      dockerfile: Dockerfile.api
+    restart: unless-stopped
+    ports:
+      - "${API_PORT:-18787}:8787"
+    environment:
+      DATABASE_PROVIDER: postgres
+      DATABASE_URL: postgresql://${POSTGRES_USER:-ultracontext}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ultracontext}
+      ULTRACONTEXT_ADMIN_KEY: ${ULTRACONTEXT_ADMIN_KEY}
+      PORT: "8787"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes: {}
+"#;
+
+fn env_map(path: &Path) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if let Ok(values) = IndexSecrets::parse_env(path) {
+        for (key, value) in values {
+            map.insert(key, value);
+        }
+    }
+    map
+}
+
+fn write_env_map(path: &Path, map: &BTreeMap<String, String>) -> CoreResult<()> {
+    let mut text = String::new();
+    for (key, value) in map {
+        text.push_str(key);
+        text.push('=');
+        text.push_str(value);
+        text.push('\n');
+    }
+    atomic_write(path, text.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut out = String::with_capacity(bytes * 2);
+    while out.len() < bytes * 2 {
+        out.push_str(&uuid::Uuid::new_v4().simple().to_string());
+    }
+    out.truncate(bytes * 2);
+    out
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn nvm_bin_directories(environment: &HostEnvironment) -> Vec<PathBuf> {
+    let mut directories = Vec::new();
+    let root = environment.home_directory.join(".nvm/versions/node");
+    if let Ok(entries) = fs::read_dir(root) {
+        let mut versions: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path().join("bin"))
+            .filter(|path| path.is_dir())
+            .collect();
+        versions.sort();
+        versions.reverse();
+        directories.extend(versions);
+    }
+    directories.push(environment.home_directory.join(".volta/bin"));
+    directories.push(environment.home_directory.join(".bun/bin"));
+    directories
+}
+
+fn find_node_executable(environment: &HostEnvironment) -> Option<PathBuf> {
+    let extra = nvm_bin_directories(environment);
+    find_executable("node", environment, &extra)
+}
+
+fn find_npm_executable(environment: &HostEnvironment, node: Option<&Path>) -> Option<PathBuf> {
+    if let Some(node) = node {
+        if let Some(parent) = node.parent() {
+            let sibling = parent.join("npm");
+            if is_executable_file(&sibling) {
+                return Some(sibling);
+            }
+        }
+    }
+    let extra = nvm_bin_directories(environment);
+    find_executable("npm", environment, &extra)
+}
+
 // MARK: - SessionIngest
 
-/// Publishes local sessions into the Context Index. Existing contexts are never rewritten.
+/// Publishes local sessions into UltraContext. Existing contexts are never rewritten.
 pub struct SessionIngest {
     environment: HostEnvironment,
     paths: IndexPaths,
@@ -1130,6 +1686,8 @@ impl SessionIngest {
         }
         let secrets = IndexSecrets::load(&self.paths)?;
         let mut state = load_ingest_state(&self.paths.ingest_state());
+        let mut changed = false;
+        let mut first_error: Option<CoreError> = None;
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for adapter in self.registry.all() {
             let installation = adapter.discover(&self.environment, &PathOverrides::default());
@@ -1140,18 +1698,129 @@ impl SessionIngest {
             let mut published = 0usize;
             for session in &outcome.sessions {
                 let key = format!("{}:{}", session.agent.raw(), session.original_id);
-                if state.contains_key(&key) {
+                if let Some(entry) = state.get(&key) {
+                    let Some(previous_count) = entry.message_count else {
+                        if let Some(entry) = state.get_mut(&key) {
+                            entry.message_count = Some(session.message_count);
+                            entry.updated_at = session.updated_at;
+                        }
+                        save_ingest_state(&self.paths.ingest_state(), &state)?;
+                        changed = false;
+                        continue;
+                    };
+                    if session.message_count <= previous_count {
+                        continue;
+                    }
+                    let result = (|| -> CoreResult<Option<usize>> {
+                        let messages = load_all_messages(adapter.as_ref(), session)?;
+                        let previous = previous_count.min(messages.len());
+                        if messages.len() > previous {
+                            let context_id = entry.context_id.clone();
+                            self.append_messages(
+                                &secrets,
+                                &context_id,
+                                session,
+                                &messages[previous..],
+                            )?;
+                            Ok(Some(messages.len()))
+                        } else {
+                            Ok(None)
+                        }
+                    })();
+                    match result {
+                        Ok(Some(count)) => {
+                            if let Some(entry) = state.get_mut(&key) {
+                                entry.message_count = Some(count);
+                                entry.updated_at = session.updated_at;
+                            }
+                            save_ingest_state(&self.paths.ingest_state(), &state)?;
+                            changed = false;
+                            published += 1;
+                        }
+                        Ok(None) => {
+                            if let Some(entry) = state.get_mut(&key) {
+                                entry.message_count = Some(session.message_count);
+                            }
+                            save_ingest_state(&self.paths.ingest_state(), &state)?;
+                            changed = false;
+                        }
+                        Err(error) => {
+                            self.record_error(&format!(
+                                "Could not update session {}: {error}",
+                                session.title
+                            ));
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                        }
+                    }
                     continue;
                 }
-                let messages = load_all_messages(adapter.as_ref(), session)?;
-                let context_id = self.create_context(&secrets, session)?;
-                self.append_messages(&secrets, &context_id, session, &messages)?;
-                state.insert(key, context_id);
-                published += 1;
+                let messages = match load_all_messages(adapter.as_ref(), session) {
+                    Ok(messages) => messages,
+                    Err(error) => {
+                        self.record_error(&format!(
+                            "Could not read session {}: {error}",
+                            session.title
+                        ));
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                        continue;
+                    }
+                };
+                let context_id = match self.create_context(&secrets, session) {
+                    Ok(context_id) => context_id,
+                    Err(error) => {
+                        self.record_error(&format!(
+                            "Could not create context for {}: {error}",
+                            session.title
+                        ));
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                        continue;
+                    }
+                };
+                // Persist the context id before appending so a failed batch can resume without
+                // creating a duplicate context on the next scan.
+                state.insert(
+                    key.clone(),
+                    IngestEntry {
+                        context_id: context_id.clone(),
+                        message_count: Some(0),
+                        updated_at: session.updated_at,
+                    },
+                );
+                save_ingest_state(&self.paths.ingest_state(), &state)?;
+                match self.append_messages(&secrets, &context_id, session, &messages) {
+                    Ok(()) => {
+                        if let Some(entry) = state.get_mut(&key) {
+                            entry.message_count = Some(messages.len());
+                            entry.updated_at = session.updated_at;
+                        }
+                        save_ingest_state(&self.paths.ingest_state(), &state)?;
+                        published += 1;
+                    }
+                    Err(error) => {
+                        self.record_error(&format!(
+                            "Could not publish messages for {}: {error}",
+                            session.title
+                        ));
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
+                }
             }
             counts.insert(adapter.kind().raw().to_string(), published);
         }
-        save_ingest_state(&self.paths.ingest_state(), &state)?;
+        if changed {
+            save_ingest_state(&self.paths.ingest_state(), &state)?;
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
         Ok(counts)
     }
 
@@ -1160,13 +1829,52 @@ impl SessionIngest {
         let mut state = load_ingest_state(&self.paths.ingest_state());
         let key = format!("{}:{}", session.agent.raw(), session.original_id);
         if let Some(existing) = state.get(&key) {
-            return Ok(existing.clone());
+            return Ok(existing.context_id.clone());
         }
         let context_id = self.create_context(&secrets, session)?;
         self.append_messages(&secrets, &context_id, session, messages)?;
-        state.insert(key, context_id.clone());
+        state.insert(
+            key,
+            IngestEntry {
+                context_id: context_id.clone(),
+                message_count: Some(messages.len()),
+                updated_at: session.updated_at,
+            },
+        );
         save_ingest_state(&self.paths.ingest_state(), &state)?;
         Ok(context_id)
+    }
+
+    fn post_with_retry(
+        &self,
+        url: &str,
+        api_key: &str,
+        body: &[u8],
+    ) -> CoreResult<(u16, Vec<u8>)> {
+        let mut attempt = 0usize;
+        loop {
+            attempt += 1;
+            match self.http.post(url, api_key, body) {
+                Ok((code, _response)) if code >= 500 && attempt < 3 => {
+                    std::thread::sleep(Duration::from_millis(120 * attempt as u64));
+                }
+                Ok(result) => return Ok(result),
+                Err(_) if attempt < 3 => {
+                    std::thread::sleep(Duration::from_millis(120 * attempt as u64));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    pub fn record_error(&self, message: &str) {
+        let path = self.paths.ingest_log();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{}", redact(message));
+        }
     }
 
     fn create_context(
@@ -1179,18 +1887,18 @@ impl SessionIngest {
         payload.insert("metadata".to_string(), body);
         let bytes = serde_json::to_vec(&serde_json::Value::Object(payload))?;
         let url = join_url(&secrets.base_url, "contexts");
-        let (code, response) = self.http.post(&url, &secrets.api_key, &bytes)?;
+        let (code, response) = self.post_with_retry(&url, &secrets.api_key, &bytes)?;
         if !(200..300).contains(&code) {
-            return Err(CoreError::msg("Context Index rejected a new context."));
+            return Err(CoreError::msg("UltraContext rejected a new context."));
         }
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(&response) else {
-            return Err(CoreError::msg("Context Index rejected a new context."));
+            return Err(CoreError::msg("UltraContext rejected a new context."));
         };
         let id = value
             .get("id")
             .and_then(|id| id.as_str())
             .map(str::to_string);
-        id.ok_or_else(|| CoreError::msg("Context Index rejected a new context."))
+        id.ok_or_else(|| CoreError::msg("UltraContext rejected a new context."))
     }
 
     fn append_messages(
@@ -1224,7 +1932,11 @@ impl SessionIngest {
                 Some(timestamp) => timestamp.to_rfc3339_opts(SecondsFormat::Secs, true),
                 None => Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
             };
-            let message_text: String = text.chars().take(8_000).collect();
+            let message_text: String = text
+                .chars()
+                .filter(|character| *character != '\0')
+                .take(8_000)
+                .collect();
             let mut content = serde_json::Map::new();
             content.insert(
                 "message".to_string(),
@@ -1255,9 +1967,9 @@ impl SessionIngest {
         while index < payloads.len() {
             let end = (index + 15).min(payloads.len());
             let body = serde_json::to_vec(&payloads[index..end])?;
-            let (code, _) = self.http.post(&url, &secrets.api_key, &body)?;
+            let (code, _) = self.post_with_retry(&url, &secrets.api_key, &body)?;
             if !(200..300).contains(&code) {
-                return Err(CoreError::msg("Context Index rejected message batch."));
+                return Err(CoreError::msg("UltraContext rejected a message batch."));
             }
             index = end;
         }
@@ -1276,6 +1988,7 @@ fn role_raw(role: MessageRole) -> &'static str {
 }
 
 fn session_metadata(session: &SessionSummary) -> serde_json::Value {
+    let clean = |value: &str| value.replace('\0', "");
     let mut metadata = serde_json::Map::new();
     metadata.insert(
         "source".to_string(),
@@ -1283,15 +1996,15 @@ fn session_metadata(session: &SessionSummary) -> serde_json::Value {
     );
     metadata.insert(
         "session_id".to_string(),
-        serde_json::Value::String(session.original_id.clone()),
+        serde_json::Value::String(clean(&session.original_id)),
     );
     metadata.insert(
         "project_path".to_string(),
-        serde_json::Value::String(session.project_path.clone()),
+        serde_json::Value::String(clean(&session.project_path)),
     );
     metadata.insert(
         "berth_origin".to_string(),
-        serde_json::Value::String(session.id.clone()),
+        serde_json::Value::String(clean(&session.id)),
     );
     serde_json::Value::Object(metadata)
 }
@@ -1313,14 +2026,40 @@ fn load_all_messages(
     Ok(messages)
 }
 
-fn load_ingest_state(path: &Path) -> BTreeMap<String, String> {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IngestEntry {
+    context_id: String,
+    #[serde(default)]
+    message_count: Option<usize>,
+    #[serde(default)]
+    updated_at: Option<DateTime<Utc>>,
+}
+
+fn load_ingest_state(path: &Path) -> BTreeMap<String, IngestEntry> {
     let Ok(data) = fs::read(path) else {
         return BTreeMap::new();
     };
-    serde_json::from_slice::<BTreeMap<String, String>>(&data).unwrap_or_default()
+    if let Ok(state) = serde_json::from_slice::<BTreeMap<String, IngestEntry>>(&data) {
+        return state;
+    }
+    serde_json::from_slice::<BTreeMap<String, String>>(&data)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(key, context_id)| {
+            (
+                key,
+                IngestEntry {
+                    context_id,
+                    message_count: None,
+                    updated_at: None,
+                },
+            )
+        })
+        .collect()
 }
 
-fn save_ingest_state(path: &Path, state: &BTreeMap<String, String>) -> CoreResult<()> {
+fn save_ingest_state(path: &Path, state: &BTreeMap<String, IngestEntry>) -> CoreResult<()> {
     let json = serde_json::to_vec_pretty(state)?;
     atomic_write(path, &json)
 }

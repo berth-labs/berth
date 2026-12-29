@@ -19,6 +19,8 @@ regex = "1"
 toml_edit = "0.23"
 jsonc-parser = { version = "0.26", features = ["serde"] }
 ureq = { version = "3", features = ["json"] }
+flate2 = "1"
+tar = "0.4"
 
 [dev-dependencies]
 tempfile = "3"

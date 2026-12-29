@@ -17,8 +17,8 @@ React 19 + TypeScript + Tailwind v4 + shadcn/ui renderer (`src`). Minimum macOS 
 | 4 Migration | Complete | Pair-generic Rust engine: in-memory plan, verified backup, transactional writers, independent destination-reading validator, history, restore; migration and backup tests. |
 | 5 Context | Complete | Read-only discovery/preview with secret redaction, overwrite-protected copy with timestamped backup, tests. |
 | 6 Harness | Complete | MCP discovery across all harnesses incl. project scopes and real config shapes; per-harness codecs; masked views; unmanaged import preserving config; skills discovery with symlink validation, broken-link reporting, conflict detection, review/bulk migration into managed copies with adoption and backups. 17 Rust harness tests + UI-managed flows. |
-| 7 Local Index | Complete | Context Index runtime (install/compose/health/daemon lifecycle) and session ingest/publish ported with injectable process/HTTP ports and tests. Settings holds full controls; sidebar shows status and quick controls. |
-| 8 Quality | Partial | Rust core test suites and Vitest renderer tests pass; bundle smoke test passes. Manual VoiceOver pass, notarization and interrupted-write kill tests remain. |
+| 7 UltraContext | Complete | Required default runtime: pinned network install of stack + CLI under `~/.berth`, env/key generation and reuse, Docker/Kiri Compose, API key provisioning, `/health` + `/mcp` checks, real daemon lifecycle and incremental ingest on bootstrap/refresh/migration. Required `ultracontext` MCP server and built-in skills auto-projected to installed harnesses and locked; full UI stays usable with a persistent required banner and Settings popover (no Stop). |
+| 8 Quality | Partial | Rust core test suites and Vitest renderer tests pass (including required defaults and UltraContext banner); bundle smoke test passes. Manual VoiceOver pass, notarization and interrupted-write kill tests remain. |
 
 ## Known limits
 

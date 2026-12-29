@@ -8,6 +8,7 @@ import { applyTheme, ROUTES, useAppStore } from "@/stores/app";
 import { Sidebar } from "@/components/app/Sidebar";
 import { CommandPalette } from "@/components/app/CommandPalette";
 import { StartupBlocked, StartupFailed, StartupLoading } from "@/components/app/StartupViews";
+import { UltraContextBanner } from "@/components/app/UltraContextBanner";
 import { SessionsPage } from "@/features/sessions/SessionsPage";
 import { ProjectsPage } from "@/features/projects/ProjectsPage";
 import { MigrationPage } from "@/features/migration/MigrationPage";
@@ -38,13 +39,16 @@ function Workbench() {
     <div className="flex h-full overflow-hidden bg-background">
       <Sidebar />
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-background">
-        {route === "sessions" && <SessionsPage />}
-        {route === "projects" && <ProjectsPage />}
-        {route === "migration" && <MigrationPage />}
-        {route === "mcp" && <McpPage />}
-        {route === "skills" && <SkillsPage />}
-        {route === "context" && <ContextPage />}
-        {route === "settings" && <SettingsPage />}
+        <UltraContextBanner />
+        <div className="min-h-0 flex-1 overflow-hidden">
+          {route === "sessions" && <SessionsPage />}
+          {route === "projects" && <ProjectsPage />}
+          {route === "migration" && <MigrationPage />}
+          {route === "mcp" && <McpPage />}
+          {route === "skills" && <SkillsPage />}
+          {route === "context" && <ContextPage />}
+          {route === "settings" && <SettingsPage />}
+        </div>
       </main>
       <CommandPalette />
     </div>

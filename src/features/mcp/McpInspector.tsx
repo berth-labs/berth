@@ -67,6 +67,7 @@ function ManagedServerInspector({ server, onClose }: { server: McpServerView; on
           <>
             <TransportBadge transport={server.transport} />
             <BadgePill tone="neutral">Managed</BadgePill>
+            {server.required ? <BadgePill tone="info">Required</BadgePill> : null}
             {server.variants.length > 0 ? (
               <BadgePill tone="warning">{plural(server.variants.length, "variant")}</BadgePill>
             ) : null}

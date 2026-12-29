@@ -20,13 +20,13 @@ import { cn } from "@/lib/utils";
 import { useAppStore } from "@/stores/app";
 import { SettingsSection, errorMessage } from "./SettingsShared";
 
-type IndexAction = "start" | "stop" | "restart" | "reindex";
+type IndexAction = "start" | "restart" | "reindex";
 
 const STATUS_LABEL: Record<string, string> = {
-  healthy: "Context Index is running",
-  starting: "Context Index is starting",
-  stopped: "Context Index is stopped",
-  failed: "Context Index failed",
+  healthy: "UltraContext is running",
+  starting: "UltraContext is starting",
+  stopped: "UltraContext is not running",
+  failed: "UltraContext failed",
 };
 
 const STATUS_TONE: Record<string, Tone> = {
@@ -48,26 +48,19 @@ export function LocalIndexSection() {
     try {
       if (action === "reindex") {
         await api.reindexContextIndex();
-        toast.success("Sessions published to the local index");
+        toast.success("Publishing sessions to UltraContext");
       } else {
-        const request =
-          action === "start"
-            ? api.startContextIndex
-            : action === "stop"
-              ? api.stopContextIndex
-              : api.restartContextIndex;
+        const request = action === "start" ? api.startContextIndex : api.restartContextIndex;
         const health = await request();
         setIndexHealth(health);
       }
     } catch (error) {
       const title =
         action === "start"
-          ? "Could not start the local index"
-          : action === "stop"
-            ? "Could not stop the local index"
-            : action === "restart"
-              ? "Could not restart the local index"
-              : "Reindex failed";
+          ? "Could not start UltraContext"
+          : action === "restart"
+            ? "Could not restart UltraContext"
+            : "Reindex failed";
       toast.error(title, { description: errorMessage(error) });
     } finally {
       setBusy(null);
@@ -76,13 +69,13 @@ export function LocalIndexSection() {
 
   const status = indexHealth?.status ?? "stopped";
   const tone = STATUS_TONE[status] ?? "neutral";
-  const statusLabel = STATUS_LABEL[status] ?? "Context Index is stopped";
+  const statusLabel = STATUS_LABEL[status] ?? "UltraContext is not running";
 
   return (
-    <SettingsSection title="Local index" className="divide-y divide-border/70">
+    <SettingsSection title="UltraContext" className="divide-y divide-border/70">
       {!indexHealth ? (
         <div className="px-3.5 py-4 text-[12.5px] text-muted-foreground">
-          Local index status is not available yet. Refresh the index from the sidebar to check again.
+          UltraContext status is not available yet. Retry from the banner or refresh the index.
         </div>
       ) : (
         <>
@@ -90,13 +83,14 @@ export function LocalIndexSection() {
             <div className="flex flex-wrap items-center gap-2">
               <StatusDot tone={tone} />
               <span className="text-[13px] font-medium text-foreground">{statusLabel}</span>
+              <BadgePill tone="info">Required</BadgePill>
               <BadgePill tone={tone}>{status}</BadgePill>
             </div>
 
             {indexHealth.status === "failed" ? (
-              <Callout tone="error" title="Local index failed">
+              <Callout tone="error" title="UltraContext failed">
                 <span className="selectable">
-                  {indexHealth.detail || "The local Context Index stopped unexpectedly."}
+                  {indexHealth.detail || "UltraContext stopped unexpectedly."}
                 </span>
               </Callout>
             ) : (
@@ -104,6 +98,10 @@ export function LocalIndexSection() {
                 {indexHealth.detail || "No status detail reported."}
               </p>
             )}
+            <p className="text-[11.5px] leading-relaxed text-muted-foreground">
+              Required for sharing sessions, context and skills across your harnesses. Berth keeps
+              UltraContext running and wires its MCP server and skills into every available harness.
+            </p>
 
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-muted-foreground">
               {indexHealth.apiHost && (
@@ -130,17 +128,7 @@ export function LocalIndexSection() {
                 disabled={busy !== null}
               >
                 {busy === "start" && <InlineSpinner />}
-                Start
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => void run("stop")}
-                disabled={busy !== null}
-              >
-                {busy === "stop" && <InlineSpinner />}
-                Stop
+                Retry
               </Button>
               <Button
                 type="button"
@@ -158,7 +146,7 @@ export function LocalIndexSection() {
                 className="ml-auto"
                 onClick={() => void run("reindex")}
                 disabled={busy !== null}
-                title="Publish all sessions to the local index again"
+                title="Publish all sessions to UltraContext again"
               >
                 {busy === "reindex" ? (
                   <InlineSpinner />
@@ -178,7 +166,7 @@ export function LocalIndexSection() {
                   variant="ghost"
                   size="xs"
                   className="-ml-1.5 text-[12px] text-muted-foreground hover:text-foreground"
-                  title="Show or hide the local index log"
+                  title="Show or hide the UltraContext log"
                 >
                   <ChevronRight
                     className={cn(

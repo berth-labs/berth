@@ -122,7 +122,7 @@ export function ResultView({ report, onRequestRestore }: ResultViewProps) {
       )}
 
       {publishWarning && (
-        <Callout tone="warning" title="Context Index not updated">
+        <Callout tone="warning" title="UltraContext not updated">
           {publishWarning}
         </Callout>
       )}

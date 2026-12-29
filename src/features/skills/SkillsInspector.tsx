@@ -72,7 +72,11 @@ function ManagedSkillInspector({ skill, onClose }: { skill: ManagedSkillView; on
         badges={
           <>
             <BadgePill tone="neutral">Version {skill.version}</BadgePill>
-            <BadgePill tone={builtin ? "neutral" : "info"}>{builtin ? "Built-in" : "Managed"}</BadgePill>
+            {skill.required ? (
+              <BadgePill tone="info">Required</BadgePill>
+            ) : (
+              <BadgePill tone={builtin ? "neutral" : "info"}>{builtin ? "Built-in" : "Managed"}</BadgePill>
+            )}
           </>
         }
       />
@@ -107,7 +111,9 @@ function ManagedSkillInspector({ skill, onClose }: { skill: ManagedSkillView; on
         <InspectorSection title="Source harnesses">
           {builtin ? (
             <p className="text-[12px] leading-relaxed text-muted-foreground">
-              Built-in skill — registered automatically by Berth.
+              {skill.required
+                ? "Required UltraContext skill — installed automatically in every available harness by Berth."
+                : "Built-in skill — registered automatically by Berth."}
             </p>
           ) : (
             <HarnessChips harnesses={skill.sourceHarnesses} short={false} />
